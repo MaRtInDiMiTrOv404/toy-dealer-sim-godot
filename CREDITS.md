@@ -24,3 +24,20 @@ https://creativecommons.org/publicdomain/zero/1.0/
 - UI Pack — https://kenney.nl/assets/ui-pack
 
 Кодът на играта е оригинален (GDScript, Godot 4).
+
+## v4.0 добавки
+
+- Процедурни текстури (асфалт, тротоар, трева, дървен под, тухла, мазилка, керемиди)
+  и плакати в `assets/textures/` — генерирани оригинално за тази игра (Python/PIL), без външни източници.
+- Картата, механиките и UI са оригинална интерпретация в духа на градските симулатори;
+  не са копирани активи, карти или текстове от Schedule I или друга игра.
+
+## v4.0 допълнителни CC0 активи (намерени онлайн)
+
+- Kenney Mini Shop, Factory Kit — https://kenney.nl/assets/mini-shop · https://kenney.nl/assets/factory-kit (CC0)
+- Poly Pizza CC0 модели: SWAT и щит (Quaternius/CreativeTrio), хидрант, пощенска кутия,
+  кофа, табела, играчки робот/динозавър/патица/хеликоптер/кукла/шиба —
+  https://poly.pizza (лицензът CC0 е проверен на страницата на всеки модел;
+  CC-BY модели са отхвърлени и не се ползват)
+- ambientCG CC0 текстури: Asphalt025C, PavingStones128, Bricks097, WoodFloor040 —
+  https://ambientcg.com (CC0, без атрибуция; ползва се само Color картата, намалена до 512px)

@@ -1,9 +1,9 @@
 extends Node3D
-## Toy Dealer Sim v3.0 — завършена 3D low-poly игра за магазин за играчки (Godot 4).
+## Toy Dealer Sim v4.0 — завършена 3D low-poly игра за магазин за играчки (Godot 4).
 ## Истински CC0 3D модели и звуци от Kenney (виж CREDITS.md) + свят/UI от код. Play (F5).
 
 const SAVE_PATH := "user://toy_dealer_save.json"
-const VERSION := "3.0"
+const VERSION := "4.0"
 
 # Доставчици: цена на част и качество на частите (влияе на качеството на играчките)
 const SUPPLIERS := [
@@ -76,6 +76,7 @@ var cam_pivot: Node3D
 var pitch := 0.0
 var sun: DirectionalLight3D
 var env: Environment
+var sky_mat: ProceduralSkyMaterial
 var shelf_root: Node3D
 var customers: Array = []
 var pedestrians: Array = []
@@ -105,13 +106,50 @@ var interact_points: Array = []
 var current_point: Dictionary = {}
 var panel_from_menu := false
 var current_panel := ""
+var paint_queue: Array = []
+var police: Dictionary = {}
+var police_cooldown := 25.0
+var chase_timer := 0.0
+var marker_node: Node3D
+var marker_target := Vector3.ZERO
+var marker_name := ""
+var delivery_clients: Dictionary = {}
+var dim: ColorRect
+var hud_chip: PanelContainer
+var goal_card: PanelContainer
+var hotbar: HBoxContainer
+var heat_bar: ProgressBar
+var inv_selected := ""
+var msg_panel: PanelContainer
+var arm_nodes: Array = []
+var phone_app := "home"
+var station_visuals: Dictionary = {}
+const LOCATIONS := [
+	{"name": "Магазинът", "pos": Vector3(0, 0, 8.0)},
+	{"name": "Фонтанът", "pos": Vector3(13.5, 0, 9.5)},
+	{"name": "Паркът", "pos": Vector3(-24, 0, -8)},
+	{"name": "Мотелът", "pos": Vector3(24, 0, 2.0)},
+	{"name": "Полицията", "pos": Vector3(-24, 0, 25.5)},
+	{"name": "Складът", "pos": Vector3(24, 0, 25.5)},
+	{"name": "Пекарната", "pos": Vector3(-17, 0, 6.0)},
+	{"name": "Кафето", "pos": Vector3(17.5, 0, 5.5)},
+	{"name": "Паркингът", "pos": Vector3(20, 0, 12.0)},
+]
+const PROPERTY_DEFS := [
+	{"key": "room", "name": "Стая в мотела", "price": 1200, "desc": "Спиш без наем за магазина (-15 €/ден) и heat пада по-бързо."},
+	{"key": "warehouse", "name": "Склад", "price": 3500, "desc": "Криене от полицията, heat пада 2x по-бързо, +20 място на рафта."},
+	{"key": "bigshop", "name": "Голям магазин", "price": 6000, "desc": "+40 място на рафта и +10 репутация веднага."},
+]
 
 
 func default_state() -> Dictionary:
 	return {
 		"money": 250, "parts": 14, "parts_q": 1.0, "day": 1, "xp": 0, "rep": 50,
 		"storage": {"0:1": 2, "1:1": 1}, "shelf": {},
-		"upgrades": {"shelf": 0, "speed": 0, "worker": 0, "seller": 0, "restocker": 0, "ads": 0, "decor": 0},
+		"upgrades": {"shelf": 0, "speed": 0, "worker": 0, "seller": 0, "restocker": 0, "ads": 0, "decor": 0, "painter": 0, "packer": 0},
+		"wip": {}, "painted": {}, "special": 0, "heat": 0,
+		"properties": {"room": 0, "warehouse": 0, "bigshop": 0},
+		"distributors": 0, "dist_stock": 0, "dist_special": 0, "deliveries_done": 0, "fines": 0,
 		"sold": 0, "earned": 0, "goal": 0, "orders_done": 0, "loan": 0,
 		"orders": [], "event": "none",
 		"today": {"sold": 0, "earned": 0, "spent": 0},
@@ -217,6 +255,26 @@ func mat_glass() -> StandardMaterial3D:
 	return m
 
 
+var tex_cache: Dictionary = {}
+
+func mat_tex(tex_name: String, tint := Color.WHITE, uv_scale := 8.0) -> StandardMaterial3D:
+	var key := "%s|%s|%.1f" % [tex_name, tint.to_html(), uv_scale]
+	if tex_cache.has(key):
+		return tex_cache[key]
+	var m := StandardMaterial3D.new()
+	var path := "res://assets/textures/%s.png" % tex_name
+	if not ResourceLoader.exists(path):
+		path = "res://assets/textures/%s.jpg" % tex_name
+	if ResourceLoader.exists(path):
+		m.albedo_texture = load(path)
+		m.uv1_scale = Vector3(uv_scale, uv_scale, uv_scale)
+		m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	m.albedo_color = tint
+	m.roughness = 0.92
+	tex_cache[key] = m
+	return m
+
+
 func _mesh(parent: Node3D, mesh: Mesh, pos: Vector3, color: Color, rot_y := 0.0) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
@@ -271,6 +329,7 @@ func add_label3d(parent: Node3D, pos: Vector3, text: String, size := 64, color :
 	var l := Label3D.new()
 	l.text = text
 	l.font_size = size
+	l.pixel_size = 0.0038
 	l.modulate = color
 	l.outline_size = 12
 	l.outline_modulate = Color(0, 0, 0, 0.55)
@@ -304,6 +363,10 @@ func play_anim(node: Node, anim: String) -> void:
 		return
 	for child in node.find_children("*", "AnimationPlayer", true, false):
 		var ap := child as AnimationPlayer
+		for cand in [anim, "walk", "Walk", "run", "Run", "idle", "Idle"]:
+			if ap.has_animation(cand):
+				anim = cand
+				break
 		if ap.has_animation(anim):
 			var a := ap.get_animation(anim)
 			a.loop_mode = Animation.LOOP_LINEAR
@@ -316,7 +379,8 @@ func _build_environment() -> void:
 	var we := WorldEnvironment.new()
 	env = Environment.new()
 	var sky := Sky.new()
-	var sm := ProceduralSkyMaterial.new()
+	sky_mat = ProceduralSkyMaterial.new()
+	var sm := sky_mat
 	sm.sky_top_color = Color(0.18, 0.48, 0.95)
 	sm.sky_horizon_color = Color(0.78, 0.9, 1.0)
 	sm.ground_bottom_color = Color(0.3, 0.45, 0.3)
@@ -326,20 +390,26 @@ func _build_environment() -> void:
 	env.background_mode = Environment.BG_SKY
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_color = Color(0.85, 0.88, 0.95)
-	env.ambient_light_energy = 0.55
+	env.ambient_light_energy = 0.42
 	env.adjustment_enabled = true
-	env.adjustment_saturation = 1.32
-	env.adjustment_contrast = 1.07
+	env.adjustment_saturation = 1.14
+	env.adjustment_contrast = 1.04
+	env.adjustment_brightness = 0.98
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	env.fog_enabled = true
 	env.fog_light_color = Color(0.78, 0.9, 1.0)
-	env.fog_density = 0.0035
+	env.fog_density = 0.0021
 	env.glow_enabled = true
+	env.glow_intensity = 0.55
+	env.glow_strength = 0.85
+	env.glow_bloom = 0.06
 	we.environment = env
 	add_child(we)
 	sun = DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-52, -35, 0)
-	sun.light_energy = 1.25
+	sun.light_energy = 1.12
+	sun.shadow_blur = 1.4
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	sun.light_color = Color(1.0, 0.96, 0.88)
 	sun.shadow_enabled = true
 	sun.directional_shadow_max_distance = 110.0
@@ -460,17 +530,28 @@ func _animate_walk(node: Node3D, phase: float) -> void:
 
 func _build_world() -> void:
 	# Земя, улица, тротоари, пешеходна пътека
-	add_box(self, Vector3(0, -0.26, 0), Vector3(130, 0.5, 130), Color(0.35, 0.72, 0.35), true)
-	add_box(self, Vector3(0, 0.01, 17), Vector3(130, 0.06, 9), Color(0.16, 0.16, 0.2), true)
-	add_box(self, Vector3(0, 0.03, 9.2), Vector3(130, 0.08, 6.6), Color(0.62, 0.6, 0.57), true)
-	add_box(self, Vector3(0, 0.03, 24.8), Vector3(130, 0.08, 6.6), Color(0.62, 0.6, 0.57), true)
+	var ground := add_box(self, Vector3(0, -0.26, 8), Vector3(150, 0.5, 130), Color.WHITE, true)
+	(ground.get_child(0) as MeshInstance3D).material_override = mat_tex("grass", Color(0.9, 1.0, 0.9), 46.0)
+	var road := add_box(self, Vector3(0, 0.01, 17), Vector3(150, 0.06, 9), Color.WHITE, true)
+	(road.get_child(0) as MeshInstance3D).material_override = mat_tex("asphalt2", Color.WHITE, 38.0)
+	var road2 := add_box(self, Vector3(34, 0.012, 8), Vector3(8, 0.06, 76), Color.WHITE, true)
+	(road2.get_child(0) as MeshInstance3D).material_override = mat_tex("asphalt2", Color.WHITE, 30.0)
+	var road3 := add_box(self, Vector3(-34, 0.012, 8), Vector3(8, 0.06, 76), Color.WHITE, true)
+	(road3.get_child(0) as MeshInstance3D).material_override = mat_tex("asphalt2", Color.WHITE, 30.0)
+	for swz in [9.2, 24.8]:
+		var sw := add_box(self, Vector3(0, 0.03, swz), Vector3(150, 0.08, 6.6), Color.WHITE, true)
+		(sw.get_child(0) as MeshInstance3D).material_override = mat_tex("sidewalk2", Color(1.15, 1.15, 1.18), 24.0)
+	for swx in [29.2, 38.8, -29.2, -38.8]:
+		var sw2 := add_box(self, Vector3(swx, 0.03, 8), Vector3(2.4, 0.08, 76), Color.WHITE, true)
+		(sw2.get_child(0) as MeshInstance3D).material_override = mat_tex("sidewalk", Color(0.8, 0.8, 0.82), 30.0)
 	for i in range(-14, 15):
 		add_box(self, Vector3(i * 4.2, 0.06, 17), Vector3(1.9, 0.02, 0.26), Color(1, 1, 1))
 	for i in range(6):
 		add_box(self, Vector3(0, 0.055, 13.6 + i * 1.35), Vector3(3.2, 0.02, 0.7), Color(0.95, 0.95, 0.95))
 
 	# ---- Магазинът
-	add_box(self, Vector3(0, 0.06, -1), Vector3(15.4, 0.12, 11.4), Color(0.88, 0.68, 0.45), true)
+	var shop_floor := add_box(self, Vector3(0, 0.06, -1), Vector3(15.4, 0.12, 11.4), Color.WHITE, true)
+	(shop_floor.get_child(0) as MeshInstance3D).material_override = mat_tex("wood2", Color.WHITE, 5.0)
 	add_box(self, Vector3(0, 0.14, 0.4), Vector3(6.5, 0.04, 4.2), Color(0.75, 0.25, 0.35)) # килим
 	add_box(self, Vector3(0, 0.16, 0.4), Vector3(5.7, 0.04, 3.5), Color(0.9, 0.5, 0.3))
 	var wall := Color(0.98, 0.74, 0.44)
@@ -515,7 +596,7 @@ func _build_world() -> void:
 	for lx in [-4.5, 0.0, 4.5]:
 		var omni := OmniLight3D.new()
 		omni.position = Vector3(lx, 3.3, -1)
-		omni.light_energy = 0.7
+		omni.light_energy = 0.45
 		omni.omni_range = 8.0
 		omni.light_color = Color(1, 0.93, 0.8)
 		add_child(omni)
@@ -524,8 +605,8 @@ func _build_world() -> void:
 		bulb.material_override = mat_glow(Color(1, 0.92, 0.7), 1.4)
 	# Плакати по стените
 	for i in range(4):
-		var poster := add_box(self, Vector3(-5.4 + i * 3.6, 2.5, -6.28), Vector3(1.7, 1.15, 0.05), CLOTHES[i * 2 % CLOTHES.size()])
-		add_sphere(self, Vector3(-5.4 + i * 3.6, 2.55, -6.2), 0.34, Color(1, 1, 1))
+		var poster := add_box(self, Vector3(-5.4 + i * 3.6, 3.05, -6.28), Vector3(1.05, 1.35, 0.05), Color.WHITE)
+		(poster as MeshInstance3D).material_override = mat_tex("poster%d" % i, Color.WHITE, 1.0)
 	# Рафтове
 	shelf_root = Node3D.new()
 	add_child(shelf_root)
@@ -673,7 +754,11 @@ func _build_world() -> void:
 		add_box(self, Vector3(i * 5.0, 0.6, -13), Vector3(0.18, 1.2, 0.18), Color(0.9, 0.9, 0.9))
 		add_box(self, Vector3(i * 5.0, 0.6, 28.5), Vector3(0.18, 1.2, 0.18), Color(0.9, 0.9, 0.9))
 
+	_build_expansion()
 	_build_kenney_decor()
+	_build_stations()
+	_build_police()
+	_build_marker()
 	interact_points = [
 		{"id": "supplier", "pos": Vector3(6.0, 0, 8.6), "prompt": "[E] Доставчици — купи части"},
 		{"id": "bench", "pos": Vector3(-6.3, 0, 0.8), "prompt": "[E] Работна маса — сглоби играчка"},
@@ -681,6 +766,10 @@ func _build_world() -> void:
 		{"id": "upgrades", "pos": Vector3(7.0, 0, 0.8), "prompt": "[E] Ъпгрейди и работници"},
 		{"id": "bank", "pos": Vector3(3.8, 0, 2.8), "prompt": "[E] Каса / Банка / Статистика"},
 		{"id": "bed", "pos": Vector3(-6.4, 0, -5.2), "prompt": "[E] Спи — дневен отчет и нов ден"},
+		{"id": "paint", "pos": Vector3(-6.3, 0, 3.1), "prompt": "[E] Станция за боядисване"},
+		{"id": "pack", "pos": Vector3(6.3, 0, -3.1), "prompt": "[E] Станция за опаковане"},
+		{"id": "properties", "pos": Vector3(24, 0, 5.5), "prompt": "[E] Имоти — мотел / склад / голям магазин"},
+		{"id": "distributors", "pos": Vector3(-13.5, 0, 9.5), "prompt": "[E] Дистрибутори"},
 	]
 
 
@@ -723,8 +812,11 @@ func _build_kenney_decor() -> void:
 	# Легло модел върху кодовото
 	add_model(self, "furniture_bedSingle", Vector3(-5.6, 0.18, -5.15), 1.05, PI / 2.0)
 	# Витрина: голямо мече + премиум експонати до прозорците
-	add_model(self, "furniture_bear", Vector3(-4.9, 0.72, 5.55), 3.2, 0.0)
-	add_model(self, "furniture_bear", Vector3(4.9, 0.72, 5.55), 2.5, -0.4)
+	var big_teddy := make_toy_visual(0, 2)
+	big_teddy.position = Vector3(-4.9, 0.72, 5.55)
+	big_teddy.scale = Vector3.ONE * 2.1
+	add_child(big_teddy)
+	add_model(self, "furniture_bear", Vector3(4.9, 0.72, 5.55), 1.7, -0.4)
 	add_model(self, "space_rocket_topA", Vector3(6.1, 0.72, 5.55), 1.4, 0.0)
 	add_model(self, "space_astronautA", Vector3(3.7, 0.72, 5.55), 1.25, 0.3)
 	add_model(self, "toy_vehicle-monster-truck", Vector3(-3.6, 0.72, 5.55), 0.85, 0.5)
@@ -739,7 +831,7 @@ func _build_kenney_decor() -> void:
 	add_model(self, "space_craft_racer", Vector3(-0.35, 0.8, 0.95), 0.7, 0.4)
 	add_model(self, "mini_character-robot", Vector3(1.45, 0.8, 0.1), 0.95, -0.4)
 	add_box(self, Vector3(0.35, 0.4, 0.55), Vector3(3.2, 0.8, 1.35), Color(0.68, 0.47, 0.28), true)
-	add_label3d(self, Vector3(0.35, 1.7, 0.55), "ВИТРИНА", 44, Color(1, 0.9, 0.55))
+	add_label3d(self, Vector3(0.35, 1.42, 0.55), "ВИТРИНА", 34, Color(1, 0.9, 0.55))
 	# ---- Улица: дървета, цветя, пейки, лампи, светофар (Nature/City Kits)
 	var tree_models := ["nature_tree_default", "nature_tree_oak", "nature_tree_pineTallA", "nature_tree_detailed", "nature_tree_fat", "city_tree-large", "city_tree-small", "toy_tree"]
 	var tree_pos := [Vector3(-12.5, 0, 10.2), Vector3(12.8, 0, 11.8), Vector3(-13.5, 0, -7), Vector3(13.5, 0, -8),
@@ -778,6 +870,19 @@ func _build_kenney_decor() -> void:
 	# Ограда пред парка отдясно
 	for i in range(5):
 		add_model(self, "city_fence", Vector3(11.2 + i * 1.9, 0, 3.4), 2.6, 0.0)
+	# ---- v4 реквизит: Mini Shop / Factory / градски (CC0)
+	add_model(self, "shop_gacha-machine", Vector3(-6.6, 0.12, 3.9), 2.4, 0.5)
+	add_model(self, "shop_cash-register", Vector3(3.8, 1.18, 2.55), 1.9, PI)
+	add_model(self, "shop_hand-truck", Vector3(5.4, 0.12, 4.0), 2.2, -0.6)
+	add_model(self, "shop_shopping-cart", Vector3(-8.9, 0.05, 6.6), 2.3, 0.7)
+	add_model(self, "shop_shelf-boxes", Vector3(7.05, 0.12, -0.4), 2.7, -PI / 2.0)
+	add_model(self, "factory_conveyor", Vector3(-6.3, 0.12, -1.7), 2.4, PI / 2.0)
+	add_model(self, "factory_robot-arm-a", Vector3(-7.0, 0.12, 0.2), 2.2, 0.9)
+	add_model(self, "factory_machine", Vector3(6.9, 0.12, -4.9), 2.3, -PI / 2.0)
+	add_model(self, "city_hydrant", Vector3(-9.6, 0.05, 11.4), 1.6, 0.0)
+	add_model(self, "city_mailbox", Vector3(9.6, 0.05, 11.2), 1.7, PI)
+	add_model(self, "city_trashcan-large", Vector3(-3.2, 0.05, 11.5), 0.55, 0.0)
+	add_model(self, "city_town-sign", Vector3(-13.5, 0.05, 11.6), 1.8, 0.0)
 	# ---- Фон: истински сгради (City Commercial + Suburban) като skyline
 	var skyline := ["city_building-a", "city_building-b", "city_building-c", "city_building-d", "city_building-e",
 		"city_building-f", "city_building-g", "city_building-h", "city_building-i", "city_building-j", "city_building-k",
@@ -802,12 +907,175 @@ func _build_kenney_decor() -> void:
 
 
 
+func _sign(parent: Node3D, pos: Vector3, text: String, bg: Color, fg := Color(1, 0.9, 0.55), w := 6.0) -> void:
+	add_box(parent, pos, Vector3(w, 1.0, 0.24), bg, true)
+	var l := add_label3d(parent, pos + Vector3(0, 0.02, 0.2), text, 96, fg)
+	l.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+
+
+func _build_expansion() -> void:
+	# ---- Парк на запад
+	var park := Node3D.new()
+	park.position = Vector3(-24, 0, -8)
+	add_child(park)
+	var lawn := add_box(park, Vector3(0, 0.04, 0), Vector3(15, 0.08, 13), Color.WHITE, true)
+	(lawn.get_child(0) as MeshInstance3D).material_override = mat_tex("grass", Color(1.05, 1.1, 1.0), 9.0)
+	var path := add_box(park, Vector3(0, 0.09, 0), Vector3(2.2, 0.04, 13), Color.WHITE, true)
+	(path.get_child(0) as MeshInstance3D).material_override = mat_tex("sidewalk", Color.WHITE, 7.0)
+	var path2 := add_box(park, Vector3(0, 0.09, 0), Vector3(15, 0.04, 2.2), Color.WHITE, true)
+	(path2.get_child(0) as MeshInstance3D).material_override = mat_tex("sidewalk", Color.WHITE, 7.0)
+	_sign(park, Vector3(0, 3.4, 6.2), "ПАРК", Color(0.16, 0.45, 0.28), Color.WHITE, 3.6)
+	add_cyl(park, Vector3(-1.5, 1.6, 6.2), 0.07, 0.07, 3.2, Color(0.3, 0.3, 0.32))
+	add_cyl(park, Vector3(1.5, 1.6, 6.2), 0.07, 0.07, 3.2, Color(0.3, 0.3, 0.32))
+	for pp in [Vector3(-5, 0, -4), Vector3(5, 0, -4.5), Vector3(-5.5, 0, 3.5), Vector3(5.5, 0, 4), Vector3(0, 0, -5.5)]:
+		add_model(park, ["nature_tree_oak", "nature_tree_detailed", "nature_tree_fat", "nature_tree_default", "city_tree-large"][rng.randi() % 5], pp, 3.0, rng.randf() * TAU)
+	for bp in [Vector3(-2.4, 0, 2.5), Vector3(2.4, 0, -2.5), Vector3(-2.4, 0, -3.5)]:
+		add_model(park, "furniture_bench", bp, 3.2, PI / 2.0)
+	add_cyl(park, Vector3(3.6, 0.3, 3.4), 1.5, 1.7, 0.6, Color(0.78, 0.8, 0.86))
+	add_cyl(park, Vector3(3.6, 0.55, 3.4), 1.3, 1.3, 0.14, Color(0.35, 0.72, 0.96))
+	# ---- Мотел на изток
+	_building(Vector3(24, 0, -3), 13, 7.5, Color(0.96, 0.82, 0.66), Color(0.55, 0.32, 0.2), "МОТЕЛ")
+	_sign(self, Vector3(24, 5.4, 1.6), "МОТЕЛ · СТАИ", Color(0.35, 0.2, 0.55), Color(1, 0.85, 0.4), 7.5)
+	for mx in [20.0, 24.0, 28.0]:
+		add_box(self, Vector3(mx, 1.15, 0.85), Vector3(1.1, 2.3, 0.14), Color(0.4, 0.26, 0.16), true)
+		add_box(self, Vector3(mx + 1.5, 1.7, 0.85), Vector3(1.2, 1.1, 0.1), Color(0.72, 0.88, 0.98))
+	# ---- Полицейски участък югозапад
+	var pd := Node3D.new()
+	pd.position = Vector3(-24, 0, 31)
+	add_child(pd)
+	var pd_wall := add_box(pd, Vector3(0, 2.6, 0), Vector3(13, 5.2, 8), Color.WHITE, true)
+	(pd_wall.get_child(0) as MeshInstance3D).material_override = mat_tex("brick2", Color(0.82, 0.88, 1.0), 4.0)
+	add_box(pd, Vector3(0, 5.45, 0), Vector3(13.6, 0.5, 8.6), Color(0.16, 0.22, 0.45), true)
+	_sign(pd, Vector3(0, 4.35, -4.25), "ПОЛИЦИЯ", Color(0.1, 0.18, 0.45), Color.WHITE, 7.0)
+	for wx in [-4.5, -1.5, 1.5, 4.5]:
+		add_box(pd, Vector3(wx, 2.6, -4.06), Vector3(1.5, 1.6, 0.1), Color(0.65, 0.82, 0.96))
+	add_box(pd, Vector3(0, 1.2, -4.06), Vector3(1.6, 2.4, 0.14), Color(0.14, 0.2, 0.42), true)
+	var pd_car := Node3D.new()
+	pd_car.position = Vector3(-19.5, 0.42, 25.8)
+	add_child(pd_car)
+	add_model(pd_car, "car_police", Vector3.ZERO, 1.5, PI / 2.0)
+	for cx in [-27.5, -25.5, -23.5]:
+		add_model(self, "car_cone", Vector3(cx, 0.05, 25.2), 1.7, 0.0)
+	# ---- Склад югоизток
+	var wh := Node3D.new()
+	wh.position = Vector3(24, 0, 31)
+	add_child(wh)
+	var wh_wall := add_box(wh, Vector3(0, 3.0, 0), Vector3(14, 6.0, 9), Color.WHITE, true)
+	(wh_wall.get_child(0) as MeshInstance3D).material_override = mat_tex("brick2", Color(1.0, 0.94, 0.86), 4.0)
+	var wh_roof := add_box(wh, Vector3(0, 6.3, 0), Vector3(14.8, 0.6, 9.8), Color.WHITE, true)
+	(wh_roof.get_child(0) as MeshInstance3D).material_override = mat_tex("roof", Color.WHITE, 5.0)
+	_sign(wh, Vector3(0, 5.0, -4.75), "СКЛАД", Color(0.45, 0.3, 0.16), Color(1, 0.9, 0.6), 5.5)
+	add_box(wh, Vector3(0, 1.9, -4.56), Vector3(4.6, 3.8, 0.16), Color(0.55, 0.6, 0.66), true)
+	for i in range(5):
+		add_box(wh, Vector3(0, 0.55 + i * 0.72, -4.66), Vector3(4.6, 0.1, 0.06), Color(0.4, 0.44, 0.5))
+	for i in range(7):
+		add_model(wh, "furniture_cardboardBoxClosed" if i % 2 == 0 else "furniture_cardboardBoxOpen",
+			Vector3(-5.6 + (i % 4) * 1.05, 0.05 + (i / 4) * 0.72, -5.6), 3.0, rng.randf_range(-0.18, 0.18))
+	# ---- Паркинг изток
+	var lot := add_box(self, Vector3(20.5, 0.035, 12.0), Vector3(11, 0.07, 6.4), Color.WHITE, true)
+	(lot.get_child(0) as MeshInstance3D).material_override = mat_tex("asphalt", Color(1.12, 1.12, 1.12), 7.0)
+	for i in range(5):
+		add_box(self, Vector3(16.2 + i * 2.15, 0.09, 12.0), Vector3(0.14, 0.02, 5.6), Color(1, 1, 1))
+	_sign(self, Vector3(15.6, 2.9, 8.6), "ПАРКИНГ", Color(0.18, 0.3, 0.55), Color.WHITE, 4.2)
+	# ---- Алея и допълнителни сгради/реквизит
+	_building(Vector3(-24, 0, -20), 12, 10, Color(0.92, 0.8, 0.72), Color(0.6, 0.35, 0.3), "АПТЕКА")
+	_building(Vector3(24, 0, -20), 12, 12, Color(0.78, 0.88, 0.92), Color(0.3, 0.45, 0.6), "ХОТЕЛ")
+	_building(Vector3(0, 0, 38), 18, 11, Color(0.9, 0.84, 0.74), Color(0.5, 0.36, 0.26), "ПАЗАР")
+	for lp in [Vector3(-20, 0, 12.3), Vector3(20, 0, 21.7), Vector3(-29.2, 0, -2), Vector3(29.2, 0, 22), Vector3(-29.2, 0, 22), Vector3(29.2, 0, -2)]:
+		add_model(self, "city_light-curved", lp, 5.2, rng.randf() * TAU)
+	for bp in [Vector3(-15, 0, 23.8), Vector3(15, 0, 9.0), Vector3(-28.5, 0, 14), Vector3(28.5, 0, 14)]:
+		add_model(self, "furniture_bench", bp, 3.3, rng.randf() * TAU)
+		add_model(self, "furniture_trashcan", bp + Vector3(1.5, 0, 0), 2.3, 0.0)
+
+
+func _build_stations() -> void:
+	# Станция за боядисване (ляво в магазина)
+	var paint := Node3D.new()
+	paint.position = Vector3(-6.3, 0, 3.1)
+	add_child(paint)
+	add_box(paint, Vector3(0, 0.92, 0), Vector3(2.3, 0.16, 1.25), Color(0.35, 0.4, 0.55), true)
+	for lx in [-1.0, 1.0]:
+		for lz in [-0.48, 0.48]:
+			add_box(paint, Vector3(lx, 0.44, lz), Vector3(0.14, 0.88, 0.14), Color(0.28, 0.32, 0.45))
+	for i in range(5):
+		add_cyl(paint, Vector3(-0.85 + i * 0.42, 1.14, -0.32), 0.13, 0.13, 0.28, CLOTHES[i % CLOTHES.size()])
+		add_cyl(paint, Vector3(-0.85 + i * 0.42, 1.3, -0.32), 0.14, 0.14, 0.05, Color(0.85, 0.87, 0.9))
+	add_box(paint, Vector3(0.45, 1.22, 0.3), Vector3(0.7, 0.44, 0.5), Color(0.95, 0.55, 0.75))
+	add_label3d(self, Vector3(-6.3, 2.25, 3.1), "БОЯДИСВАНЕ — E", 48, Color(0.75, 0.9, 1))
+	station_visuals["paint"] = paint
+	# Станция за опаковане (дясно)
+	var pack := Node3D.new()
+	pack.position = Vector3(6.3, 0, -3.1)
+	add_child(pack)
+	add_box(pack, Vector3(0, 0.92, 0), Vector3(2.3, 0.16, 1.25), Color(0.5, 0.38, 0.24), true)
+	for lx in [-1.0, 1.0]:
+		for lz in [-0.48, 0.48]:
+			add_box(pack, Vector3(lx, 0.44, lz), Vector3(0.14, 0.88, 0.14), Color(0.4, 0.3, 0.18))
+	add_model(pack, "furniture_cardboardBoxOpen", Vector3(-0.55, 1.0, 0), 2.2, 0.2)
+	add_model(pack, "furniture_cardboardBoxClosed", Vector3(0.45, 1.0, 0.1), 2.0, -0.3)
+	add_cyl(pack, Vector3(0.85, 1.12, -0.38), 0.14, 0.14, 0.24, Color(0.9, 0.85, 0.7), Vector3(PI / 2, 0, 0))
+	add_label3d(self, Vector3(6.3, 2.25, -3.1), "ОПАКОВАНЕ — E", 48, Color(1, 0.9, 0.65))
+	station_visuals["pack"] = pack
+
+
+func _build_marker() -> void:
+	marker_node = Node3D.new()
+	marker_node.visible = false
+	add_child(marker_node)
+	var beam := add_cyl(marker_node, Vector3(0, 4.5, 0), 0.55, 0.85, 9.0, Color.WHITE)
+	var bm := StandardMaterial3D.new()
+	bm.albedo_color = Color(1.0, 0.8, 0.2, 0.32)
+	bm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bm.emission_enabled = true
+	bm.emission = Color(1.0, 0.75, 0.2)
+	bm.emission_energy_multiplier = 1.6
+	bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	beam.material_override = bm
+	beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var ring := add_cyl(marker_node, Vector3(0, 0.12, 0), 1.15, 1.15, 0.08, Color(1, 0.8, 0.2))
+	ring.material_override = mat_glow(Color(1, 0.8, 0.2), 1.2)
+
+
+func set_marker(pos: Vector3, name_text: String) -> void:
+	marker_target = pos
+	marker_name = name_text
+	if marker_node:
+		marker_node.position = Vector3(pos.x, 0, pos.z)
+		marker_node.visible = true
+
+
+func clear_marker() -> void:
+	marker_name = ""
+	if marker_node:
+		marker_node.visible = false
+
+
+func _build_police() -> void:
+	var node := Node3D.new()
+	var swat := add_model(node, "police_swat", Vector3.ZERO, 1.0, 0.0)
+	if swat == null:
+		node.queue_free()
+		node = _make_person(Color(0.14, 0.22, 0.5), Color(0.9, 0.68, 0.5), "Инспектор", 1.02)
+	else:
+		play_anim(swat, "Run")
+		for meta_name in ["arm_l", "arm_r", "leg_l", "leg_r"]:
+			var dummy := Node3D.new()
+			node.add_child(dummy)
+			node.set_meta(meta_name, dummy)
+		add_label3d(node, Vector3(0, 2.35, 0), "Инспектор", 56, Color(1, 1, 1))
+	node.position = Vector3(-20, 0.08, 10.6)
+	add_child(node)
+	police = {"node": node, "wp": 0, "phase": 0.0, "state": "patrol",
+		"route": [Vector3(-20, 0.08, 10.6), Vector3(0, 0.08, 10.6), Vector3(20, 0.08, 10.6),
+			Vector3(20, 0.08, 23.6), Vector3(0, 0.08, 23.6), Vector3(-20, 0.08, 23.6)]}
+
+
 func make_toy_visual(toy_idx: int, quality := 1) -> Node3D:
 	var t: Dictionary = TOYS[toy_idx]
 	var c: Color = t["color"]
 	var v := Node3D.new()
 	# Част от играчките са истински CC0 модели
-	var model_toys := {0: ["furniture_bear", 1.55], 1: ["toy_vehicle-racer", 1.15], 3: ["mini_character-robot", 1.05], 7: ["space_rocket_topA", 1.25]}
+	var model_toys := {0: ["furniture_bear", 1.55], 1: ["toy_vehicle-racer", 1.15], 2: ["toy2_doll", 0.35], 3: ["toy2_robot-animated", 0.5], 5: ["toy2_trex", 0.13], 6: ["toy2_helicopter", 0.3], 7: ["space_rocket_topA", 1.25]}
 	if model_toys.has(toy_idx):
 		var spec: Array = model_toys[toy_idx]
 		if add_model(v, spec[0], Vector3(-0.2 if toy_idx == 0 else 0, 0, 0.12 if toy_idx == 0 else 0), float(spec[1])) != null:
@@ -936,10 +1204,10 @@ func _build_player() -> void:
 	var cam := Camera3D.new()
 	cam.fov = 72.0
 	cam_pivot.add_child(cam)
-	add_box(cam, Vector3(0.46, -0.58, -0.85), Vector3(0.07, 0.07, 0.26), Color(0.2, 0.5, 0.95))
-	add_sphere(cam, Vector3(0.46, -0.57, -1.0), 0.055, Color(0.95, 0.75, 0.58))
-	add_box(cam, Vector3(-0.46, -0.6, -0.85), Vector3(0.07, 0.07, 0.26), Color(0.2, 0.5, 0.95))
-	add_sphere(cam, Vector3(-0.46, -0.59, -1.0), 0.055, Color(0.95, 0.75, 0.58))
+	arm_nodes.append(add_box(cam, Vector3(0.34, -0.42, -0.72), Vector3(0.055, 0.055, 0.2), Color(0.2, 0.5, 0.95)))
+	arm_nodes.append(add_sphere(cam, Vector3(0.34, -0.41, -0.84), 0.042, Color(0.95, 0.75, 0.58)))
+	arm_nodes.append(add_box(cam, Vector3(-0.34, -0.44, -0.72), Vector3(0.055, 0.055, 0.2), Color(0.2, 0.5, 0.95)))
+	arm_nodes.append(add_sphere(cam, Vector3(-0.34, -0.43, -0.84), 0.042, Color(0.95, 0.75, 0.58)))
 
 
 # ---------------------------------------------------------------- UI
@@ -956,11 +1224,32 @@ func _lbl(parent: Node, text: String, size := 22, color := Color.WHITE) -> Label
 	return l
 
 
+func _style(bg: Color, border: Color, radius := 14, bw := 2) -> StyleBoxFlat:
+	var st := StyleBoxFlat.new()
+	st.bg_color = bg
+	st.border_color = border
+	st.set_border_width_all(bw)
+	st.set_corner_radius_all(radius)
+	st.set_content_margin_all(14)
+	st.shadow_color = Color(0, 0, 0, 0.35)
+	st.shadow_size = 6
+	st.shadow_offset = Vector2(0, 3)
+	return st
+
+
 func _btn(parent: Node, text: String, fn: Callable, size := 24) -> Button:
 	var b := Button.new()
 	b.text = text
 	b.add_theme_font_size_override("font_size", size)
-	b.custom_minimum_size = Vector2(0, 50)
+	b.add_theme_color_override("font_color", Color(0.97, 0.98, 1.0))
+	b.add_theme_color_override("font_hover_color", Color.WHITE)
+	b.add_theme_color_override("font_disabled_color", Color(0.62, 0.66, 0.74))
+	b.add_theme_stylebox_override("normal", _style(Color(0.13, 0.19, 0.32, 0.96), Color(0.35, 0.5, 0.78, 0.9)))
+	b.add_theme_stylebox_override("hover", _style(Color(0.2, 0.32, 0.55, 0.98), Color(1.0, 0.68, 0.2)))
+	b.add_theme_stylebox_override("pressed", _style(Color(0.85, 0.48, 0.1, 0.98), Color(1.0, 0.82, 0.35)))
+	b.add_theme_stylebox_override("disabled", _style(Color(0.1, 0.12, 0.17, 0.85), Color(0.3, 0.34, 0.42, 0.7)))
+	b.add_theme_stylebox_override("focus", _style(Color(0, 0, 0, 0), Color(1.0, 0.8, 0.3), 14, 3))
+	b.custom_minimum_size = Vector2(0, 52)
 	b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	b.clip_text = false
 	b.pressed.connect(func() -> void: play_sound("click"); fn.call())
@@ -968,68 +1257,103 @@ func _btn(parent: Node, text: String, fn: Callable, size := 24) -> Button:
 	return b
 
 
+func _accent_btn(parent: Node, text: String, fn: Callable, size := 26) -> Button:
+	var b := _btn(parent, text, fn, size)
+	b.add_theme_stylebox_override("normal", _style(Color(0.92, 0.52, 0.1, 0.98), Color(1.0, 0.82, 0.35), 16, 3))
+	b.add_theme_stylebox_override("hover", _style(Color(1.0, 0.6, 0.14, 1.0), Color(1.0, 0.9, 0.5), 16, 3))
+	return b
+
+
 func _panel_style() -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = Color(0.07, 0.1, 0.18, 0.95)
-	s.corner_radius_top_left = 18
-	s.corner_radius_top_right = 18
-	s.corner_radius_bottom_left = 18
-	s.corner_radius_bottom_right = 18
-	s.border_color = Color(1, 0.62, 0.15)
-	s.set_border_width_all(3)
-	s.set_content_margin_all(22)
-	return s
+	return _style(Color(0.06, 0.09, 0.17, 0.97), Color(1.0, 0.62, 0.15), 22, 3)
+
+
+func _chip_style() -> StyleBoxFlat:
+	return _style(Color(0.05, 0.08, 0.15, 0.82), Color(0.45, 0.6, 0.9, 0.55), 16, 2)
 
 
 func _build_ui() -> void:
 	hud = CanvasLayer.new()
 	add_child(hud)
-	lbl_money = _lbl(hud, "", 29, Color(1, 0.92, 0.55))
-	lbl_money.position = Vector2(18, 12)
-	lbl_money.size = Vector2(760, 80)
+	dim = ColorRect.new()
+	dim.color = Color(0.02, 0.03, 0.07, 0.55)
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dim.visible = false
+	dim.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton and (ev as InputEventMouseButton).pressed and mode == "panel":
+			close_panel())
+	hud.add_child(dim)
+	# Горен ляв чип със статистика
+	hud_chip = PanelContainer.new()
+	hud_chip.add_theme_stylebox_override("panel", _chip_style())
+	hud_chip.position = Vector2(14, 12)
+	hud_chip.size = Vector2(520, 104)
+	hud.add_child(hud_chip)
+	var chip_v := VBoxContainer.new()
+	chip_v.add_theme_constant_override("separation", 2)
+	hud_chip.add_child(chip_v)
+	lbl_money = _lbl(chip_v, "", 25, Color(1, 0.92, 0.55))
 	lbl_money.autowrap_mode = TextServer.AUTOWRAP_OFF
-	lbl_goal = _lbl(hud, "", 21, Color(0.85, 0.95, 1))
-	lbl_goal.anchor_left = 1.0
-	lbl_goal.anchor_right = 1.0
-	lbl_goal.offset_left = -492
-	lbl_goal.offset_right = -18
-	lbl_goal.offset_top = 14
-	lbl_goal.offset_bottom = 110
+	heat_bar = ProgressBar.new()
+	heat_bar.custom_minimum_size = Vector2(0, 14)
+	heat_bar.max_value = 100
+	heat_bar.value = 0
+	heat_bar.show_percentage = false
+	heat_bar.add_theme_stylebox_override("background", _style(Color(0.12, 0.14, 0.2, 0.9), Color(0.4, 0.45, 0.6, 0.7), 7, 1))
+	heat_bar.add_theme_stylebox_override("fill", _style(Color(0.95, 0.3, 0.2), Color(1, 0.6, 0.4), 7, 0))
+	chip_v.add_child(heat_bar)
+	# Карта с цел горе вдясно
+	goal_card = PanelContainer.new()
+	goal_card.add_theme_stylebox_override("panel", _chip_style())
+	goal_card.anchor_left = 1.0
+	goal_card.anchor_right = 1.0
+	goal_card.offset_left = -406
+	goal_card.offset_right = -14
+	goal_card.offset_top = 12
+	goal_card.offset_bottom = 104
+	hud.add_child(goal_card)
+	lbl_goal = _lbl(goal_card, "", 20, Color(0.88, 0.95, 1))
 	lbl_goal.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	lbl_cross = _lbl(hud, "•", 30)
 	lbl_cross.set_anchors_preset(Control.PRESET_CENTER)
 	lbl_cross.position = Vector2(-8, -22)
 	lbl_cross.autowrap_mode = TextServer.AUTOWRAP_OFF
-	lbl_msg = _lbl(hud, "", 26, Color(1, 1, 1))
-	lbl_msg.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	lbl_msg.position = Vector2(-470, -132)
-	lbl_msg.size = Vector2(940, 42)
+	# Фиксиран прозорец за съобщения (едно място, без спам)
+	msg_panel = PanelContainer.new()
+	msg_panel.add_theme_stylebox_override("panel", _chip_style())
+	msg_panel.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	msg_panel.position = Vector2(-460, -196)
+	msg_panel.size = Vector2(920, 46)
+	hud.add_child(msg_panel)
+	lbl_msg = _lbl(msg_panel, "", 24, Color.WHITE)
 	lbl_msg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	lbl_prompt = _lbl(hud, "", 27, Color(1, 0.85, 0.4))
+	lbl_msg.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lbl_prompt = _lbl(hud, "", 27, Color(1, 0.87, 0.42))
 	lbl_prompt.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	lbl_prompt.position = Vector2(-470, -84)
+	lbl_prompt.position = Vector2(-470, -248)
 	lbl_prompt.size = Vector2(940, 42)
 	lbl_prompt.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	build_bar = ProgressBar.new()
 	build_bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	build_bar.position = Vector2(-190, -176)
+	build_bar.position = Vector2(-190, -292)
 	build_bar.size = Vector2(380, 24)
 	build_bar.max_value = 100
 	build_bar.visible = false
+	build_bar.add_theme_stylebox_override("background", _style(Color(0.1, 0.12, 0.18, 0.92), Color(0.5, 0.6, 0.85), 10, 2))
+	build_bar.add_theme_stylebox_override("fill", _style(Color(0.3, 0.85, 0.45), Color(0.6, 1, 0.7), 10, 0))
 	hud.add_child(build_bar)
-	# Мини-игра за качество: маркер + зелена зона, натисни F
 	timing_box = Control.new()
 	timing_box.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	timing_box.position = Vector2(-190, -216)
+	timing_box.position = Vector2(-190, -332)
 	timing_box.size = Vector2(380, 30)
 	timing_box.visible = false
 	hud.add_child(timing_box)
 	var tbg := ColorRect.new()
-	tbg.color = Color(0.1, 0.1, 0.14, 0.85)
+	tbg.color = Color(0.1, 0.1, 0.14, 0.88)
 	tbg.size = Vector2(380, 30)
 	timing_box.add_child(tbg)
 	var zone := ColorRect.new()
-	zone.color = Color(0.25, 0.9, 0.4, 0.9)
+	zone.color = Color(0.25, 0.9, 0.4, 0.92)
 	zone.position = Vector2(380 * 0.42, 0)
 	zone.size = Vector2(380 * 0.16, 30)
 	timing_box.add_child(zone)
@@ -1037,40 +1361,49 @@ func _build_ui() -> void:
 	timing_marker.color = Color(1, 0.85, 0.2)
 	timing_marker.size = Vector2(8, 30)
 	timing_box.add_child(timing_marker)
-	var tlbl := _lbl(timing_box, "F в зелената зона = по-добро качество!", 16, Color(1, 1, 1))
+	var tlbl := _lbl(timing_box, "F в зелената зона = по-добро качество!", 16, Color.WHITE)
 	tlbl.position = Vector2(40, -26)
-	var hint := _lbl(hud, "WASD · Shift спринт · E действие · F качество · P телефон · I инвентар · Esc пауза", 17, Color(1, 1, 1, 0.78))
+	# Бърза лента долу (hotbar)
+	hotbar = HBoxContainer.new()
+	hotbar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	hotbar.position = Vector2(-330, -86)
+	hotbar.size = Vector2(660, 72)
+	hotbar.alignment = BoxContainer.ALIGNMENT_CENTER
+	hotbar.add_theme_constant_override("separation", 8)
+	hud.add_child(hotbar)
+	var hint := _lbl(hud, "WASD · Shift спринт · E действие · F качество · P телефон · I инвентар · M карта · Esc пауза", 16, Color(1, 1, 1, 0.8))
 	hint.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
-	hint.position = Vector2(16, -34)
-	hint.size = Vector2(900, 30)
+	hint.position = Vector2(16, -32)
+	hint.size = Vector2(980, 28)
 	hint.autowrap_mode = TextServer.AUTOWRAP_OFF
 
 	menu_box = PanelContainer.new()
 	menu_box.add_theme_stylebox_override("panel", _panel_style())
-	menu_box.set_anchors_preset(Control.PRESET_CENTER)
-	menu_box.position = Vector2(-300, -330)
-	menu_box.size = Vector2(600, 660)
+	menu_box.position = Vector2(56, 64)
+	menu_box.size = Vector2(540, 592)
 	hud.add_child(menu_box)
 	var mv := VBoxContainer.new()
 	mv.add_theme_constant_override("separation", 13)
 	menu_box.add_child(mv)
-	var title := _lbl(mv, "TOY DEALER SIM", 48, Color(1, 0.75, 0.25))
+	var badge := _lbl(mv, "★  v%s  ·  КВАРТАЛЪТ ТЕ ЧАКА" % VERSION, 17, Color(0.65, 0.85, 1))
+	badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var title := _lbl(mv, "TOY DEALER\nSIM", 62, Color(1, 0.76, 0.24))
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var sub := _lbl(mv, "v%s — завършена 3D игра за магазин за играчки.\nКупувай части → сглобявай с качество → продавай →\nизпълнявай поръчки → стани TOY BOSS!" % VERSION, 21)
+	var sub := _lbl(mv, "Произвеждай играчки на станции, продавай в магазина,\nдоставяй поръчки из квартала и пази се от инспектора.\nСтани TOY BOSS!", 20, Color(0.9, 0.94, 1))
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	if FileAccess.file_exists(SAVE_PATH):
-		_btn(mv, "▶ Продължи играта", func() -> void: load_game(); start_play(), 30)
-	_btn(mv, "Нова игра", func() -> void: new_game(); start_play(), 30)
-	_btn(mv, "Обучение / Как се играе", func() -> void: open_panel("help"), 26)
-	_btn(mv, "Настройки", func() -> void: open_panel("settings"), 26)
-	var foot := _lbl(mv, "WASD + мишка · E действие · P телефон · I инвентар", 18, Color(0.8, 0.85, 0.95))
+		_accent_btn(mv, "▶  Продължи играта", func() -> void: load_game(); start_play(), 30)
+	_accent_btn(mv, "▶  Нова игра", func() -> void: new_game(); start_play(), 30)
+	_btn(mv, "Обучение / Как се играе", func() -> void: open_panel("help"), 25)
+	_btn(mv, "Настройки", func() -> void: open_panel("settings"), 25)
+	var foot := _lbl(mv, "WASD + мишка · E действие · P телефон · I инвентар · M карта", 17, Color(0.78, 0.84, 0.95))
 	foot.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 	panel = PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _panel_style())
 	panel.set_anchors_preset(Control.PRESET_CENTER)
-	panel.position = Vector2(-360, -340)
-	panel.size = Vector2(720, 680)
+	panel.position = Vector2(-430, -352)
+	panel.size = Vector2(860, 704)
 	panel.visible = false
 	hud.add_child(panel)
 	var pv := VBoxContainer.new()
@@ -1093,9 +1426,21 @@ func _build_ui() -> void:
 
 func show_menu() -> void:
 	mode = "menu"
-	lbl_money.visible = false
-	lbl_goal.visible = false
+	hud_chip.visible = false
+	goal_card.visible = false
+	hotbar.visible = false
 	lbl_cross.visible = false
+	if dim:
+		dim.visible = false
+	if msg_panel:
+		msg_panel.visible = false
+	for a in arm_nodes:
+		(a as Node3D).visible = false
+	if player:
+		player.position = Vector3(4.5, 0.2, 14.2)
+		player.rotation.y = 0.28
+		pitch = -0.03
+		cam_pivot.rotation.x = pitch
 	menu_box.visible = true
 	panel.visible = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -1103,9 +1448,14 @@ func show_menu() -> void:
 
 func start_play() -> void:
 	mode = "play"
-	lbl_money.visible = true
-	lbl_goal.visible = true
+	hud_chip.visible = true
+	goal_card.visible = true
+	hotbar.visible = true
 	lbl_cross.visible = true
+	for a in arm_nodes:
+		(a as Node3D).visible = true
+	if dim:
+		dim.visible = false
 	menu_box.visible = false
 	panel.visible = false
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -1138,7 +1488,12 @@ func rank_name() -> String:
 
 
 func shelf_capacity() -> int:
-	return 14 + int(state["upgrades"]["shelf"]) * 8
+	var cap := 14 + int(state["upgrades"]["shelf"]) * 8
+	if int(state["properties"].get("warehouse", 0)) > 0:
+		cap += 20
+	if int(state["properties"].get("bigshop", 0)) > 0:
+		cap += 40
+	return cap
 
 
 func count_in(d: Dictionary) -> int:
@@ -1175,10 +1530,16 @@ func event_def() -> Dictionary:
 func update_hud() -> void:
 	if lbl_money == null:
 		return
-	lbl_money.text = "%d €   Части: %d   Рафт: %d/%d   Склад: %d\nДен %d · %s   %s (%d XP)   Репутация %d%s" % [
+	lbl_money.text = "%d €   Части %d   Рафт %d/%d   Склад %d\nДен %d · %s   %s (%d XP)   Реп. %d   Heat %d%s" % [
 		int(state["money"]), int(state["parts"]), count_in(state["shelf"]), shelf_capacity(),
 		count_in(state["storage"]), int(state["day"]), clock_text(), rank_name(), int(state["xp"]), int(state["rep"]),
+		int(state.get("heat", 0)),
 		"   Кредит %d €" % int(state["loan"]) if int(state["loan"]) > 0 else ""]
+	if heat_bar:
+		heat_bar.max_value = 100
+		heat_bar.value = float(state.get("heat", 0))
+		heat_bar.visible = int(state.get("heat", 0)) > 0
+	_refresh_hotbar()
 	var gi := int(state["goal"])
 	var orders_txt := ""
 	var active := 0
@@ -1187,11 +1548,14 @@ func update_hud() -> void:
 			active += 1
 	if active > 0:
 		orders_txt = "\nАктивни поръчки: %d (P)" % active
+	var marker_txt := ""
+	if marker_name != "" and player:
+		marker_txt = "\n➤ %s — %d м" % [marker_name, int(player.global_position.distance_to(marker_target))]
 	if gi < GOALS.size():
 		var g: Dictionary = GOALS[gi]
-		lbl_goal.text = "Цел: %s\n%d / %d · награда %d €%s" % [g["text"], int(state[g["key"]]), int(g["target"]), int(g["reward"]), orders_txt]
+		lbl_goal.text = "Цел: %s\n%d / %d · награда %d €%s%s" % [g["text"], int(state[g["key"]]), int(g["target"]), int(g["reward"]), orders_txt, marker_txt]
 	else:
-		lbl_goal.text = "Всички цели изпълнени! Ти си TOY BOSS!%s" % orders_txt
+		lbl_goal.text = "Всички цели изпълнени! Ти си TOY BOSS!%s%s" % [orders_txt, marker_txt]
 
 
 func show_msg(text: String) -> void:
@@ -1199,7 +1563,43 @@ func show_msg(text: String) -> void:
 		return
 	last_msg = text
 	lbl_msg.text = text
+	if msg_panel:
+		msg_panel.visible = text != "" and mode != "menu"
 	msg_timer = 3.4
+
+
+func _refresh_hotbar() -> void:
+	if hotbar == null:
+		return
+	for c in hotbar.get_children():
+		c.queue_free()
+	var slots := [
+		["ЧАСТИ", str(int(state["parts"])), Color(0.5, 0.75, 1)],
+		["СГЛОБЕНИ", str(count_in(state.get("wip", {}))), Color(0.95, 0.75, 0.3)],
+		["БОЯДИСАНИ", str(count_in(state.get("painted", {}))), Color(0.95, 0.5, 0.8)],
+		["ГОТОВИ", str(count_in(state["storage"])), Color(0.45, 0.95, 0.55)],
+		["СПЕЦИАЛНИ", str(int(state.get("special", 0))), Color(1, 0.4, 0.35)],
+		["ТЕЛЕФОН [P]", str(state["orders"].size()), Color(0.75, 0.65, 1)],
+	]
+	for sl in slots:
+		var pc := PanelContainer.new()
+		pc.custom_minimum_size = Vector2(102, 66)
+		pc.add_theme_stylebox_override("panel", _style(Color(0.06, 0.09, 0.16, 0.88), sl[2], 12, 2))
+		var v := VBoxContainer.new()
+		v.add_theme_constant_override("separation", 0)
+		pc.add_child(v)
+		var a := _lbl(v, sl[0], 13, sl[2])
+		a.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		a.autowrap_mode = TextServer.AUTOWRAP_OFF
+		var b := _lbl(v, sl[1], 26, Color.WHITE)
+		b.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		b.autowrap_mode = TextServer.AUTOWRAP_OFF
+		hotbar.add_child(pc)
+
+
+func add_heat(n: int) -> void:
+	state["heat"] = clampi(int(state.get("heat", 0)) + n, 0, 100)
+	update_hud()
 
 
 # ---------------------------------------------------------------- панели
@@ -1208,7 +1608,16 @@ func open_panel(id: String) -> void:
 		panel_from_menu = true
 	current_panel = id
 	mode = "panel"
+	if dim:
+		dim.visible = true
 	panel.visible = true
+	panel.modulate = Color(1, 1, 1, 0.0)
+	panel.scale = Vector2(0.96, 0.96)
+	panel.pivot_offset = panel.size / 2.0
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(panel, "modulate:a", 1.0, 0.16)
+	tw.tween_property(panel, "scale", Vector2.ONE, 0.16).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	menu_box.visible = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	for c in panel_body.get_children():
@@ -1231,7 +1640,9 @@ func open_panel(id: String) -> void:
 					b.disabled = int(state["money"]) < cost
 		"bench":
 			panel_title.text = "Сглобяване на играчки"
-			_lbl(panel_body, "Части: %d (качество %.2f) · опашка: %d/3\nПо време на сглобяване натисни F в зелената зона за по-добро качество!" % [int(state["parts"]), float(state["parts_q"]), build_queue.size()], 21)
+			_lbl(panel_body, "Части: %d (качество %.2f) · опашка: %d/3\n1) Сглоби тук → 2) Боядисай (ляво) с F в зелената зона → 3) Опаковай (дясно) → рафт." % [int(state["parts"]), float(state["parts_q"]), build_queue.size()], 21)
+			var spec_btn := _accent_btn(panel_body, "★ Специална играчка (без лиценз) — 6 части + 40 € · продава се за ~320 €, но вдига Heat!", func() -> void: queue_special(); open_panel("bench"), 21)
+			spec_btn.disabled = int(state["parts"]) < 6 or int(state["money"]) < 40 or build_queue.size() >= 3
 			for i in range(TOYS.size()):
 				var t: Dictionary = TOYS[i]
 				if int(state["xp"]) < int(t["unlock"]):
@@ -1265,18 +1676,48 @@ func open_panel(id: String) -> void:
 				b.disabled = count_in(state["shelf"]) >= shelf_capacity()
 		"inventory":
 			panel_title.text = "Инвентар"
-			_lbl(panel_body, "%d € · части %d (качество %.2f) · репутация %d" % [int(state["money"]), int(state["parts"]), float(state["parts_q"]), int(state["rep"])], 23)
-			_lbl(panel_body, "— Склад —", 22, Color(1, 0.9, 0.6))
-			if count_in(state["storage"]) == 0:
-				_lbl(panel_body, "Празно. Сглоби играчки на работната маса.", 21)
-			for k in state["storage"].keys():
-				if int(state["storage"][k]) > 0:
-					_lbl(panel_body, "• %s (%s) × %d — по %d €" % [TOYS[key_toy(k)]["name"], QUALITY_NAMES[key_quality(k)], int(state["storage"][k]), toy_price(key_toy(k), key_quality(k))], 21)
-			_lbl(panel_body, "— На рафта (%d/%d) —" % [count_in(state["shelf"]), shelf_capacity()], 22, Color(1, 0.9, 0.6))
-			for k in state["shelf"].keys():
-				if int(state["shelf"][k]) > 0:
-					_lbl(panel_body, "• %s (%s) × %d — по %d €" % [TOYS[key_toy(k)]["name"], QUALITY_NAMES[key_quality(k)], int(state["shelf"][k]), toy_price(key_toy(k), key_quality(k))], 21)
-			_btn(panel_body, "Към рафтовете", func() -> void: open_panel("shelf"))
+			_lbl(panel_body, "%d € · части %d (качество %.2f) · репутация %d · Heat %d" % [int(state["money"]), int(state["parts"]), float(state["parts_q"]), int(state["rep"]), int(state.get("heat", 0))], 22)
+			var rarity := [Color(0.65, 0.7, 0.8), Color(0.4, 0.85, 1.0), Color(1.0, 0.78, 0.25)]
+			var sections := [
+				["ГОТОВИ (склад)", state["storage"], true],
+				["НА РАФТА (%d/%d)" % [count_in(state["shelf"]), shelf_capacity()], state["shelf"], false],
+				["БОЯДИСАНИ (за опаковане)", state["painted"], false],
+			]
+			for sec in sections:
+				_lbl(panel_body, sec[0], 21, Color(1, 0.9, 0.6))
+				var grid := GridContainer.new()
+				grid.columns = 4
+				grid.add_theme_constant_override("h_separation", 8)
+				grid.add_theme_constant_override("v_separation", 8)
+				panel_body.add_child(grid)
+				var any := false
+				for k in (sec[1] as Dictionary).keys():
+					if int(sec[1][k]) <= 0:
+						continue
+					any = true
+					var ti := key_toy(k)
+					var q := key_quality(k)
+					var slot := _btn(grid, "%s\n%s ×%d\n%d €" % [TOYS[ti]["name"], QUALITY_NAMES[q], int(sec[1][k]), toy_price(ti, q)],
+						func() -> void: inv_selected = k; open_panel("inventory"), 19)
+					slot.custom_minimum_size = Vector2(178, 92)
+					slot.add_theme_stylebox_override("normal", _style(Color(0.1, 0.14, 0.24, 0.97), rarity[q], 14, 3 if inv_selected == k else 2))
+				if not any:
+					_lbl(grid, "— празно —", 20, Color(0.75, 0.8, 0.9))
+			_lbl(panel_body, "СГЛОБЕНИ (за боядисване): %d · СПЕЦИАЛНИ: %d" % [count_in(state["wip"]), int(state.get("special", 0))], 21, Color(1, 0.75, 0.6))
+			if inv_selected != "" and int(state["storage"].get(inv_selected, 0)) > 0:
+				var sti := key_toy(inv_selected)
+				var sq := key_quality(inv_selected)
+				_lbl(panel_body, "Избрано: %s (%s) — цена %d € · части за направа: %d" % [TOYS[sti]["name"], QUALITY_NAMES[sq], toy_price(sti, sq), int(TOYS[sti]["parts"])], 22, Color(0.85, 0.95, 1))
+				_accent_btn(panel_body, "Сложи 1 на рафта", func() -> void: move_one_to_shelf(inv_selected); open_panel("inventory"), 22)
+			var row2 := HBoxContainer.new()
+			row2.add_theme_constant_override("separation", 8)
+			panel_body.add_child(row2)
+			var b1 := _btn(row2, "Към рафтовете", func() -> void: open_panel("shelf"), 21)
+			b1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			var b2 := _btn(row2, "Боядисване", func() -> void: open_panel("paint"), 21)
+			b2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			var b3 := _btn(row2, "Опаковане", func() -> void: open_panel("pack"), 21)
+			b3.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		"upgrades":
 			panel_title.text = "Ъпгрейди и работници"
 			_lbl(panel_body, "Пари: %d € · заплати се плащат вечер при сън." % int(state["money"]), 22)
@@ -1288,6 +1729,8 @@ func open_panel(id: String) -> void:
 				["worker", "Сглобявач (работи сам, 30 €/ден)", 600, 1],
 				["seller", "Продавачка (повече покупки, 30 €/ден)", 700, 1],
 				["restocker", "Зареждач (слага на рафта сам, 25 €/ден)", 500, 1],
+				["painter", "Бояджия (боядисва сам, 30 €/ден)", 650, 1],
+				["packer", "Опаковач (опакова сам, 25 €/ден)", 550, 1],
 			]
 			for d in defs:
 				var key: String = d[0]
@@ -1302,22 +1745,62 @@ func open_panel(id: String) -> void:
 						func() -> void: buy_upgrade(key, cost); open_panel("upgrades"), 21)
 					b2.disabled = int(state["money"]) < cost
 		"phone":
-			panel_title.text = "Телефон — поръчки"
-			_lbl(panel_body, "Клиенти поръчват конкретни играчки и плащат бонус. Достави от склада.", 21)
-			if state["orders"].is_empty():
-				_lbl(panel_body, "Няма поръчки днес. Нови идват всяка сутрин.", 22)
-			for oi in range(state["orders"].size()):
-				var o: Dictionary = state["orders"][oi]
-				var ti := int(o["toy"])
-				var have := storage_count_toy(ti)
-				if bool(o.get("accepted", false)):
-					var b := _btn(panel_body, "%s иска %s — награда %d € · в склада: %d · ДОСТАВИ" % [o["name"], TOYS[ti]["name"], int(o["reward"]), have],
-						func() -> void: deliver_order(oi); open_panel("phone"), 21)
-					b.disabled = have <= 0
-				else:
-					_btn(panel_body, "Приеми: %s иска %s — награда %d € (до ден %d)" % [o["name"], TOYS[ti]["name"], int(o["reward"]), int(o["deadline"])],
-						func() -> void: accept_order(oi); open_panel("phone"), 21)
-			_btn(panel_body, "Инвентар", func() -> void: open_panel("inventory"))
+			panel_title.text = "Телефон"
+			var apps := HBoxContainer.new()
+			apps.custom_minimum_size = Vector2(0, 58)
+			apps.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+			apps.add_theme_constant_override("separation", 7)
+			panel_body.add_child(apps)
+			for app in [["home", "Начало"], ["messages", "Съобщения"], ["orders", "Поръчки"], ["map", "Карта"], ["bank", "Банка"], ["properties", "Имоти"]]:
+				var ab := _btn(apps, app[1], func() -> void: phone_app = app[0]; open_panel("phone"), 18)
+				ab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				ab.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+				ab.custom_minimum_size = Vector2(0, 58)
+				ab.autowrap_mode = TextServer.AUTOWRAP_OFF
+				if phone_app == app[0]:
+					ab.add_theme_stylebox_override("normal", _style(Color(0.92, 0.52, 0.1, 0.98), Color(1, 0.82, 0.35), 14, 3))
+			if phone_app == "home":
+				_lbl(panel_body, "%s · %d XP\nПари: %d € · Heat: %d · Репутация: %d\nПоръчки: %d · Дистрибутори: %d · Специални: %d" % [rank_name(), int(state["xp"]), int(state["money"]), int(state.get("heat", 0)), int(state["rep"]), state["orders"].size(), int(state.get("distributors", 0)), int(state.get("special", 0))], 23)
+				_btn(panel_body, "Съобщения от клиенти", func() -> void: phone_app = "messages"; open_panel("phone"), 23)
+				_btn(panel_body, "Карта на квартала", func() -> void: phone_app = "map"; open_panel("phone"), 23)
+				_btn(panel_body, "Дистрибутори", func() -> void: open_panel("distributors"), 23)
+				_btn(panel_body, "Инвентар", func() -> void: open_panel("inventory"), 23)
+			elif phone_app == "map":
+				_lbl(panel_body, "Избери място — жълтият маркер ще те води. Разстояние се вижда горе вдясно.", 21)
+				for li in range(LOCATIONS.size()):
+					var loc: Dictionary = LOCATIONS[li]
+					var dist := int(player.global_position.distance_to(loc["pos"])) if player else 0
+					_btn(panel_body, "➤ %s — %d м" % [loc["name"], dist], func() -> void: set_marker(loc["pos"], loc["name"]); close_panel(); show_msg("Маркер: %s" % loc["name"]), 22)
+				_btn(panel_body, "Махни маркера", func() -> void: clear_marker(); open_panel("phone"), 21)
+			elif phone_app == "bank":
+				_lbl(panel_body, "Пари: %d € · кредит: %d €", 23)
+				_btn(panel_body, "Отвори банката", func() -> void: open_panel("bank"), 23)
+			elif phone_app == "properties":
+				_btn(panel_body, "Отвори имотите", func() -> void: open_panel("properties"), 23)
+			else:
+				_lbl(panel_body, "Клиенти пишат за конкретни играчки. Пазари се за +20%, приеми и достави лице в лице при маркера.", 21)
+				if state["orders"].is_empty():
+					_lbl(panel_body, "Няма съобщения днес. Нови идват всяка сутрин.", 22)
+				for oi in range(state["orders"].size()):
+					var o: Dictionary = state["orders"][oi]
+					var ti := int(o["toy"])
+					var loc2: Dictionary = LOCATIONS[int(o.get("loc", 0))]
+					var have := storage_count_toy(ti)
+					_lbl(panel_body, "%s: „Искам %s! Среща при %s. Плащам %d €.“ (в склада: %d)" % [o["name"], TOYS[ti]["name"], loc2["name"], int(o["reward"]), have], 21, Color(0.9, 0.95, 1))
+					var orow := HBoxContainer.new()
+					orow.add_theme_constant_override("separation", 8)
+					panel_body.add_child(orow)
+					if bool(o.get("accepted", false)):
+						var db := _accent_btn(orow, "Маркер към клиента", func() -> void: set_marker(loc2["pos"], "%s · %s" % [o["name"], loc2["name"]]); close_panel(), 20)
+						db.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					else:
+						var ab2 := _accent_btn(orow, "Приеми (%d €)" % int(o["reward"]), func() -> void: accept_order(oi); open_panel("phone"), 20)
+						ab2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+						var hb := _btn(orow, "Контраоферта +20%", func() -> void: haggle_order(oi); open_panel("phone"), 20)
+						hb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+						hb.disabled = bool(o.get("haggled", false))
+				if int(state.get("special", 0)) > 0:
+					_accent_btn(panel_body, "★ Тих клиент: продай специална за 320 € (Heat +12)", func() -> void: sell_special(320); open_panel("phone"), 21)
 		"bank":
 			panel_title.text = "Каса / Банка / Статистика"
 			_lbl(panel_body, "Пари: %d € · кредит: %d € (лихва 2%% на ден)\n%s · %d XP · репутация %d\nПродадени: %d · спечелени общо: %d € · поръчки: %d\nДен %d · днес: продадени %d, приход %d €, разход %d €" % [
@@ -1328,6 +1811,52 @@ func open_panel(id: String) -> void:
 				_btn(panel_body, "Вземи кредит %d €" % amt, func() -> void: take_loan(amt); open_panel("bank"), 22)
 			var repay := _btn(panel_body, "Върни кредита (%d €)" % int(state["loan"]), func() -> void: repay_loan(); open_panel("bank"), 22)
 			repay.disabled = int(state["loan"]) <= 0 or int(state["money"]) < int(state["loan"])
+		"paint":
+			panel_title.text = "Станция за боядисване"
+			_lbl(panel_body, "Сглобени за боя: %d · опашка: %d/3\nНатисни F в зелената зона за Премиум качество!" % [count_in(state["wip"]), paint_queue.size()], 22)
+			if count_in(state["wip"]) == 0:
+				_lbl(panel_body, "Първо сглоби играчки на работната маса.", 21)
+			for k in state["wip"].keys():
+				if int(state["wip"][k]) <= 0:
+					continue
+				var ti2 := int(k)
+				var pb := _accent_btn(panel_body, "Боядисай %s ×%d" % [TOYS[ti2]["name"], int(state["wip"][k])],
+					func() -> void: queue_paint(ti2); open_panel("paint"), 22)
+				pb.disabled = paint_queue.size() >= 3
+			_btn(panel_body, "Към опаковане", func() -> void: open_panel("pack"), 21)
+		"pack":
+			panel_title.text = "Станция за опаковане"
+			_lbl(panel_body, "Боядисани за опаковане: %d. Опакованите отиват в склада и после на рафта." % count_in(state["painted"]), 22)
+			var allp := _accent_btn(panel_body, "Опаковай всичко", func() -> void: pack_all(); open_panel("pack"), 24)
+			allp.disabled = count_in(state["painted"]) == 0
+			for k in state["painted"].keys():
+				if int(state["painted"][k]) <= 0:
+					continue
+				_btn(panel_body, "Опаковай %s (%s) ×%d" % [TOYS[key_toy(k)]["name"], QUALITY_NAMES[key_quality(k)], int(state["painted"][k])],
+					func() -> void: pack_one(k); open_panel("pack"), 21)
+			_btn(panel_body, "Към рафтовете", func() -> void: open_panel("shelf"), 21)
+		"properties":
+			panel_title.text = "Имоти"
+			_lbl(panel_body, "Пари: %d €. Имотите дават място, скривалище и по-нисък наем." % int(state["money"]), 22)
+			for d in PROPERTY_DEFS:
+				var owned := int(state["properties"].get(String(d["key"]), 0)) > 0
+				var pb2 := _btn(panel_body, "%s — %s\n%s" % [d["name"], "КУПЕНО" if owned else "%d €" % int(d["price"]), d["desc"]],
+					func() -> void: buy_property(String(d["key"])); open_panel("properties"), 21)
+				pb2.disabled = owned or int(state["money"]) < int(d["price"])
+		"distributors":
+			panel_title.text = "Дистрибутори"
+			_lbl(panel_body, "Дистрибутори: %d/3 · стока при тях: %d готови + %d специални\nПродават през деня: готови по ~46 €, специални по ~250 € (комисиона включена). Резултатът идва в дневния отчет." % [int(state.get("distributors", 0)), int(state.get("dist_stock", 0)), int(state.get("dist_special", 0))], 21)
+			var hire := _accent_btn(panel_body, "Наеми дистрибутор — 800 €", func() -> void: hire_distributor(); open_panel("distributors"), 23)
+			hire.disabled = int(state.get("distributors", 0)) >= 3 or int(state["money"]) < 800
+			_btn(panel_body, "Дай до 12 готови играчки от склада", func() -> void: give_distributor_stock(false); open_panel("distributors"), 22)
+			_btn(panel_body, "Дай до 6 специални (тихо)", func() -> void: give_distributor_stock(true); open_panel("distributors"), 22)
+		"police":
+			panel_title.text = "Инспекторът те проверява!"
+			_lbl(panel_body, "„Стоп! Проверка на лиценза и стоката.“\nHeat: %d · специални играчки в теб: %d\nГлоба: %d € + конфискация на специалните." % [int(state.get("heat", 0)), int(state.get("special", 0)), police_fine_amount()], 24, Color(1, 0.85, 0.7))
+			_accent_btn(panel_body, "Плати глобата (%d €)" % police_fine_amount(), func() -> void: police_pay_fine(), 25)
+			_btn(panel_body, "Бягай! (Heat +18, гонитба)", func() -> void: police_run(), 24)
+			if int(state["properties"].get("warehouse", 0)) > 0:
+				_lbl(panel_body, "Съвет: складът те крие от проверки, ако си близо до него.", 20, Color(0.8, 0.95, 1))
 		"report":
 			panel_title.text = "Дневен отчет"
 			_lbl(panel_body, report_text, 24)
@@ -1352,7 +1881,16 @@ func open_panel(id: String) -> void:
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN else DisplayServer.WINDOW_MODE_FULLSCREEN), 22)
 		"help":
 			panel_title.text = "Как се играе"
-			_lbl(panel_body, "ЦЕЛ: стани TOY BOSS — най-големият търговец на играчки!\n\n1) Купи части от доставчиците отвън (E). Евтините части дават по-слаби играчки, луксозните — премиум.\n2) Сглоби играчки на работната маса (E). По време на сглобяване натисни F, когато маркерът е в зелената зона — качеството скача!\n3) Сложи играчките на рафтовете (E). Клиентите купуват само от рафта и всеки иска конкретна играчка.\n4) Проверявай телефона (P) — поръчките плащат бонус.\n5) Купувай ъпгрейди и наемай работници от таблото.\n6) На касата има банка и статистика. Кредитът помага, но има лихва.\n7) Вечер спи в леглото — отчет, наем, заплати, нови поръчки и събитие за деня.\n\nКОНТРОЛИ: WASD + мишка · Shift спринт · Space скок · E действие · F качество · P телефон · I инвентар · Esc пауза/затваряне.\nИграта се запазва сама. Нови играчки се отключват с XP.", 21)
+			_lbl(panel_body, "ЦЕЛ: стани TOY BOSS!
+
+1) Купи части от доставчиците (E).
+2) ПРОИЗВОДСТВО: сглоби на масата -> боядисай вляво (F в зелената зона = Премиум) -> опаковай вдясно -> рафт.
+3) Телефон (P): съобщения, пазарене, доставка лице в лице при жълтия маркер. Карта с M.
+4) Специалните нелицензирани играчки носят много пари, но вдигат Heat. Инспекторът проверява вечер — глоба, конфискация или бягай! Складът те крие.
+5) Работници, дистрибутори и имоти (стая/склад/голям магазин) при мотела или от телефона.
+6) Банка на касата. Вечер спи — отчет, наем, заплати, нови поръчки.
+
+КОНТРОЛИ: WASD + мишка · Shift спринт · Space скок · E действие/доставка · F качество · P телефон · I инвентар · M карта · Esc пауза.", 21)
 			_btn(panel_body, "▶ Играй", func() -> void: close_panel(), 26)
 		"pause":
 			panel_title.text = "Пауза"
@@ -1370,6 +1908,8 @@ var report_text := ""
 
 func close_panel() -> void:
 	panel.visible = false
+	if dim:
+		dim.visible = false
 	current_panel = ""
 	if panel_from_menu:
 		panel_from_menu = false
@@ -1438,14 +1978,107 @@ func roll_quality(bonus: float) -> int:
 	return 0
 
 
-func finish_build(toy_idx: int, bonus: float) -> void:
+func finish_build(toy_idx: int, bonus: float, special := false) -> void:
+	if special:
+		state["special"] = int(state.get("special", 0)) + 1
+		add_heat(7)
+		show_msg("Специална играчка готова! Продай я тихо (телефон/дистрибутор). Heat расте!")
+		play_sound("order")
+		update_hud()
+		save_game()
+		return
+	state["wip"][str(toy_idx)] = int(state["wip"].get(str(toy_idx), 0)) + 1
+	# Качеството се решава при боядисването; бонусът от F се пази за следващата боя
+	state["paint_bonus"] = bonus
+	show_msg("Сглобено: %s — занеси го на станцията за боядисване (ляво в магазина)." % TOYS[toy_idx]["name"])
+	play_sound("build")
+	update_hud()
+	save_game()
+
+
+func queue_special() -> bool:
+	if build_queue.size() >= 3:
+		show_msg("Опашката е пълна (3)")
+		return false
+	if int(state["parts"]) < 6 or int(state["money"]) < 40:
+		show_msg("За специална играчка трябват 6 части и 40 € (без лиценз!).")
+		play_sound("bad")
+		return false
+	state["parts"] = int(state["parts"]) - 6
+	state["money"] = int(state["money"]) - 40
+	state["today"]["spent"] = int(state["today"]["spent"]) + 40
+	build_queue.append({"toy": 3, "timer": 9.0, "total": 9.0, "bonus": 0.0, "timed": true, "special": true})
+	show_msg("Правиш специална (нелицензирана) играчка… пази се от инспектора!")
+	add_heat(3)
+	update_hud()
+	save_game()
+	return true
+
+
+func queue_paint(toy_idx: int) -> bool:
+	if int(state["wip"].get(str(toy_idx), 0)) <= 0:
+		show_msg("Нямаш сглобен %s за боядисване." % TOYS[toy_idx]["name"])
+		return false
+	if paint_queue.size() >= 3:
+		show_msg("Опашката за боядисване е пълна (3)")
+		return false
+	state["wip"][str(toy_idx)] = int(state["wip"][str(toy_idx)]) - 1
+	paint_queue.append({"toy": toy_idx, "timer": 3.2, "total": 3.2, "bonus": float(state.get("paint_bonus", 0.0)), "timed": false})
+	state["paint_bonus"] = 0.0
+	show_msg("Боядисваш %s — натисни F в зелената зона!" % TOYS[toy_idx]["name"])
+	play_sound("build")
+	update_hud()
+	save_game()
+	return true
+
+
+func finish_paint(toy_idx: int, bonus: float) -> void:
 	var q := roll_quality(bonus)
 	var k := "%d:%d" % [toy_idx, q]
-	state["storage"][k] = int(state["storage"].get(k, 0)) + 1
-	show_msg("Готово: %s (%s) е в склада " % [TOYS[toy_idx]["name"], QUALITY_NAMES[q]])
+	state["painted"][k] = int(state["painted"].get(k, 0)) + 1
+	show_msg("Боядисано: %s (%s) — опаковай го на станцията вдясно." % [TOYS[toy_idx]["name"], QUALITY_NAMES[q]])
 	play_sound("good" if q == 2 else "build")
 	update_hud()
 	save_game()
+
+
+func pack_one(k: String) -> bool:
+	if int(state["painted"].get(k, 0)) <= 0:
+		return false
+	state["painted"][k] = int(state["painted"][k]) - 1
+	state["storage"][k] = int(state["storage"].get(k, 0)) + 1
+	show_msg("Опаковано: %s (%s) е готово за продан!" % [TOYS[key_toy(k)]["name"], QUALITY_NAMES[key_quality(k)]])
+	play_sound("coin")
+	update_hud()
+	save_game()
+	return true
+
+
+func pack_all() -> int:
+	var n := 0
+	for k in state["painted"].keys():
+		while pack_one(k):
+			n += 1
+	return n
+
+
+func sell_special(price := 320) -> bool:
+	if int(state.get("special", 0)) <= 0:
+		show_msg("Нямаш специални играчки.")
+		return false
+	state["special"] = int(state["special"]) - 1
+	state["money"] = int(state["money"]) + price
+	state["earned"] = int(state["earned"]) + price
+	state["today"]["earned"] = int(state["today"]["earned"]) + price
+	state["sold"] = int(state["sold"]) + 1
+	add_xp(18)
+	add_heat(12)
+	show_msg("Специална играчка продадена тихо за %d €. Heat расте!" % price)
+	play_sound("coin")
+	check_goals()
+	update_hud()
+	save_game()
+	return true
 
 
 func storage_count_toy(toy_idx: int) -> int:
@@ -1529,6 +2162,104 @@ func repay_loan() -> bool:
 	return true
 
 
+func buy_property(key: String) -> bool:
+	for d in PROPERTY_DEFS:
+		if String(d["key"]) == key:
+			if int(state["properties"].get(key, 0)) > 0:
+				show_msg("Вече имаш: %s" % d["name"])
+				return false
+			if int(state["money"]) < int(d["price"]):
+				show_msg("Трябват ти %d € за %s." % [int(d["price"]), d["name"]])
+				play_sound("bad")
+				return false
+			state["money"] = int(state["money"]) - int(d["price"])
+			state["today"]["spent"] = int(state["today"]["spent"]) + int(d["price"])
+			state["properties"][key] = 1
+			if key == "bigshop":
+				state["rep"] = mini(100, int(state["rep"]) + 10)
+			show_msg("Купи: %s!" % d["name"])
+			play_sound("good")
+			refresh_shelf_visuals()
+			update_hud()
+			save_game()
+			return true
+	return false
+
+
+func hire_distributor() -> bool:
+	if int(state.get("distributors", 0)) >= 3:
+		show_msg("Максимум 3 дистрибутора.")
+		return false
+	if int(state["money"]) < 800:
+		show_msg("Дистрибуторът иска 800 € стартови.")
+		play_sound("bad")
+		return false
+	state["money"] = int(state["money"]) - 800
+	state["distributors"] = int(state.get("distributors", 0)) + 1
+	show_msg("Дистрибутор нает! Дай му стока — продава през деня (комисиона в цената).")
+	play_sound("good")
+	update_hud()
+	save_game()
+	return true
+
+
+func give_distributor_stock(special := false) -> int:
+	if int(state.get("distributors", 0)) <= 0:
+		show_msg("Първо наеми дистрибутор.")
+		return 0
+	if special:
+		var n := mini(int(state.get("special", 0)), 6)
+		state["special"] = int(state["special"]) - n
+		state["dist_special"] = int(state.get("dist_special", 0)) + n
+		if n > 0:
+			show_msg("Даде %d специални на дистрибутора (по-тихо, по-евтино)." % n)
+		update_hud()
+		save_game()
+		return n
+	var moved := 0
+	for k in state["storage"].keys():
+		while int(state["storage"][k]) > 0 and moved < 12:
+			state["storage"][k] = int(state["storage"][k]) - 1
+			moved += 1
+	state["dist_stock"] = int(state.get("dist_stock", 0)) + moved
+	if moved > 0:
+		show_msg("Даде %d готови играчки на дистрибуторите." % moved)
+	else:
+		show_msg("Нямаш готови играчки в склада.")
+	update_hud()
+	save_game()
+	return moved
+
+
+func police_fine_amount() -> int:
+	return 120 + int(state.get("heat", 0)) * 3 + int(state.get("special", 0)) * 60
+
+
+func police_pay_fine() -> void:
+	var fine := police_fine_amount()
+	var confiscated := int(state.get("special", 0))
+	state["money"] = int(state["money"]) - fine
+	state["special"] = 0
+	state["fines"] = int(state.get("fines", 0)) + 1
+	state["heat"] = maxi(0, int(state["heat"]) - 45)
+	state["rep"] = maxi(0, int(state["rep"]) - 4)
+	show_msg("Глоба %d €%s. Heat пада." % [fine, " и конфискувани %d специални" % confiscated if confiscated > 0 else ""])
+	play_sound("bad")
+	close_panel()
+	update_hud()
+	save_game()
+
+
+func police_run() -> void:
+	add_heat(18)
+	chase_timer = 18.0
+	if police.has("node"):
+		police["state"] = "chase"
+	show_msg("Бягаш от инспектора! Избягай далеч или се скрий в склада!")
+	play_sound("bad")
+	close_panel()
+
+
 func add_xp(n: int) -> void:
 	var before := rank_name()
 	state["xp"] = int(state["xp"]) + n
@@ -1600,6 +2331,7 @@ func generate_orders() -> void:
 			"name": NAMES[rng.randi() % NAMES.size()], "toy": ti,
 			"reward": int(round(float(toy_price(ti, 1)) * rng.randf_range(1.5, 1.9))),
 			"deadline": int(state["day"]) + 2, "accepted": false,
+			"loc": rng.randi() % LOCATIONS.size(), "haggled": false,
 		})
 	state["orders"] = fresh
 
@@ -1608,10 +2340,56 @@ func accept_order(oi: int) -> void:
 	if oi < 0 or oi >= state["orders"].size():
 		return
 	state["orders"][oi]["accepted"] = true
-	show_msg("Поръчка приета Сглоби и достави от телефона (P).")
+	_spawn_delivery_client(oi)
+	var loc: Dictionary = LOCATIONS[int(state["orders"][oi].get("loc", 0))]
+	set_marker(loc["pos"], "%s · %s" % [state["orders"][oi]["name"], loc["name"]])
+	show_msg("Поръчка приета! Достави лице в лице при %s (жълт маркер)." % loc["name"])
 	play_sound("order")
 	update_hud()
 	save_game()
+
+
+func haggle_order(oi: int) -> void:
+	if oi < 0 or oi >= state["orders"].size():
+		return
+	var o: Dictionary = state["orders"][oi]
+	if bool(o.get("haggled", false)):
+		show_msg("Вече се пазари за тази поръчка.")
+		return
+	o["haggled"] = true
+	var chance := 0.35 + float(state["rep"]) / 200.0
+	if rng.randf() < chance:
+		o["reward"] = int(round(float(o["reward"]) * 1.2))
+		show_msg("%s прие контраофертата: %d €!" % [o["name"], int(o["reward"])])
+		play_sound("good")
+	else:
+		show_msg("%s отказа по-висока цена. Офертата остава %d €." % [o["name"], int(o["reward"])])
+		play_sound("bad")
+	update_hud()
+	save_game()
+
+
+func _spawn_delivery_client(oi: int) -> void:
+	if delivery_clients.has(oi):
+		return
+	var o: Dictionary = state["orders"][oi]
+	var loc: Dictionary = LOCATIONS[int(o.get("loc", 0))]
+	var node := _make_person(CLOTHES[rng.randi() % CLOTHES.size()], SKIN[rng.randi() % SKIN.size()], String(o["name"]))
+	node.position = Vector3(loc["pos"].x + 1.6, 0.08, loc["pos"].z + 0.8)
+	add_child(node)
+	add_label3d(node, Vector3(0, 2.9, 0), "иска %s" % TOYS[int(o["toy"])]["name"], 48, Color(1, 0.95, 0.7))
+	delivery_clients[oi] = node
+
+
+func _clear_delivery_client(oi: int) -> void:
+	if delivery_clients.has(oi):
+		(delivery_clients[oi] as Node3D).queue_free()
+		delivery_clients.erase(oi)
+	# Пренареди индексите след изтриване на поръчка
+	var fresh: Dictionary = {}
+	for k in delivery_clients.keys():
+		fresh[int(k) - 1 if int(k) > oi else int(k)] = delivery_clients[k]
+	delivery_clients = fresh
 
 
 func deliver_order(oi: int) -> bool:
@@ -1639,7 +2417,10 @@ func deliver_order(oi: int) -> bool:
 	state["rep"] = mini(100, int(state["rep"]) + 3)
 	add_xp(12)
 	state["orders"].remove_at(oi)
-	show_msg("Поръчка доставена! +%d € " % reward)
+	_clear_delivery_client(oi)
+	clear_marker()
+	state["deliveries_done"] = int(state.get("deliveries_done", 0)) + 1
+	show_msg("Доставено лице в лице! +%d € " % reward)
 	play_sound("good")
 	check_goals()
 	update_hud()
@@ -1656,6 +2437,10 @@ func wages() -> int:
 		w += 30
 	if int(state["upgrades"]["restocker"]) > 0:
 		w += 25
+	if int(state["upgrades"].get("painter", 0)) > 0:
+		w += 30
+	if int(state["upgrades"].get("packer", 0)) > 0:
+		w += 25
 	return w
 
 
@@ -1665,6 +2450,25 @@ func sleep_day() -> void:
 	customers.clear()
 	build_queue.clear()
 	var rent := 25 + int(state["upgrades"]["shelf"]) * 5
+	if int(state["properties"].get("room", 0)) > 0:
+		rent = maxi(5, rent - 15)
+	# Дистрибуторите продават през деня
+	var dist_income := 0
+	if int(state.get("distributors", 0)) > 0:
+		var can_sell := mini(int(state.get("dist_stock", 0)), int(state["distributors"]) * 4)
+		if can_sell > 0:
+			state["dist_stock"] = int(state["dist_stock"]) - can_sell
+			dist_income += can_sell * 46
+			state["sold"] = int(state["sold"]) + can_sell
+		var can_special := mini(int(state.get("dist_special", 0)), int(state["distributors"]) * 2)
+		if can_special > 0:
+			state["dist_special"] = int(state["dist_special"]) - can_special
+			dist_income += can_special * 250
+			add_heat(6 * can_special)
+		if dist_income > 0:
+			state["money"] = int(state["money"]) + dist_income
+			state["earned"] = int(state["earned"]) + dist_income
+	state["heat"] = maxi(0, int(state.get("heat", 0)) - 30)
 	var wage := wages()
 	var interest := int(round(float(state["loan"]) * 0.02))
 	if interest > 0:
@@ -1692,6 +2496,8 @@ func sleep_day() -> void:
 		state["event"] = "discount"
 	elif roll < 0.66:
 		state["event"] = "school"
+	if dist_income > 0:
+		report_text += "\nДистрибутори: +%d €" % dist_income
 	report_text += "\n\nДен %d: %s" % [int(state["day"]), event_def()["text"]]
 	clock_min = 480.0
 	spawn_timer = 5.0
@@ -1943,12 +2749,18 @@ func _unhandled_input(event: InputEvent) -> void:
 			elif mode == "play":
 				open_panel("pause")
 		elif mode == "play":
-			if k.keycode == KEY_E and not current_point.is_empty():
+			if k.keycode == KEY_E and _try_delivery_interact():
+				pass
+			elif k.keycode == KEY_E and not current_point.is_empty():
 				if String(current_point["id"]) == "bed":
 					sleep_day()
 				else:
 					open_panel(String(current_point["id"]))
 			elif k.keycode == KEY_P:
+				phone_app = "home"
+				open_panel("phone")
+			elif k.keycode == KEY_M:
+				phone_app = "map"
 				open_panel("phone")
 			elif k.keycode == KEY_I or k.keycode == KEY_TAB:
 				open_panel("inventory")
@@ -1956,7 +2768,33 @@ func _unhandled_input(event: InputEvent) -> void:
 				_press_timing()
 
 
+func _try_delivery_interact() -> bool:
+	for oi in delivery_clients.keys():
+		var node: Node3D = delivery_clients[oi]
+		if player.global_position.distance_to(node.global_position) < 3.4:
+			if int(oi) < state["orders"].size() and bool(state["orders"][int(oi)].get("accepted", false)):
+				deliver_order(int(oi))
+				return true
+	return false
+
+
 func _press_timing() -> void:
+	if not paint_queue.is_empty() and not bool(paint_queue[0].get("timed", false)):
+		var pjob: Dictionary = paint_queue[0]
+		pjob["timed"] = true
+		var pdist := absf(timing_pos - 0.5)
+		if pdist <= 0.08:
+			pjob["bonus"] = float(pjob["bonus"]) + 0.55
+			show_msg("Перфектна боя! Качеството скача!")
+			play_sound("good")
+		elif pdist <= 0.2:
+			pjob["bonus"] = float(pjob["bonus"]) + 0.28
+			show_msg("Добра боя!")
+		else:
+			pjob["bonus"] = float(pjob["bonus"]) - 0.15
+			show_msg("Размазана боя…")
+			play_sound("bad")
+		return
 	if build_queue.is_empty():
 		return
 	var job: Dictionary = build_queue[0]
@@ -2005,8 +2843,8 @@ func _physics_process(delta: float) -> void:
 		player.velocity.y -= 18.0 * delta
 	player.move_and_slide()
 	# Граници на квартала
-	player.position.x = clampf(player.position.x, -30.0, 30.0)
-	player.position.z = clampf(player.position.z, -12.0, 27.0)
+	player.position.x = clampf(player.position.x, -40.0, 40.0)
+	player.position.z = clampf(player.position.z, -16.0, 36.0)
 	if player.position.y < -5.0:
 		player.position = Vector3(0, 0.5, 10.5)
 		player.velocity = Vector3.ZERO
@@ -2039,6 +2877,8 @@ func _process(delta: float) -> void:
 		if msg_timer <= 0.0:
 			lbl_msg.text = ""
 			last_msg = ""
+			if msg_panel:
+				msg_panel.visible = false
 	if mode != "play":
 		lbl_prompt.text = ""
 		return
@@ -2054,7 +2894,13 @@ func _process(delta: float) -> void:
 	sun.light_energy = lerpf(0.32, 1.3, sin(day_t * PI))
 	env.ambient_light_energy = lerpf(0.3, 0.55, sin(day_t * PI))
 	sun.light_color = Color(1, 0.72, 0.5).lerp(Color(1, 0.97, 0.9), sin(day_t * PI))
-	var lamp_energy := lerpf(0.4, 2.0, day_t)
+	if sky_mat:
+		var dusk := clampf((day_t - 0.62) / 0.38, 0.0, 1.0)
+		sky_mat.sky_top_color = Color(0.18, 0.48, 0.95).lerp(Color(0.1, 0.14, 0.38), dusk)
+		sky_mat.sky_horizon_color = Color(0.78, 0.9, 1.0).lerp(Color(0.98, 0.55, 0.32), dusk)
+		sky_mat.ground_horizon_color = sky_mat.sky_horizon_color
+		env.fog_light_color = Color(0.78, 0.9, 1.0).lerp(Color(0.45, 0.38, 0.5), dusk)
+	var lamp_energy := lerpf(0.4, 2.4, day_t)
 	for m in lamp_mats:
 		(m as StandardMaterial3D).emission_energy_multiplier = lamp_energy
 	update_hud()
@@ -2095,11 +2941,42 @@ func _process(delta: float) -> void:
 		timing_marker.position.x = timing_pos * 372.0
 		if float(job["timer"]) <= 0.0:
 			build_queue.pop_front()
-			finish_build(int(job["toy"]), float(job["bonus"]))
+			finish_build(int(job["toy"]), float(job["bonus"]), bool(job.get("special", false)))
 	else:
 		build_bar.visible = false
 		timing_box.visible = false
 
+	# Боядисване
+	if not paint_queue.is_empty():
+		var pjob: Dictionary = paint_queue[0]
+		pjob["timer"] = float(pjob["timer"]) - delta
+		build_bar.visible = true
+		build_bar.value = 100.0 * (1.0 - float(pjob["timer"]) / float(pjob["total"]))
+		timing_box.visible = not bool(pjob["timed"])
+		timing_pos += timing_dir * delta * 1.15
+		if timing_pos > 1.0:
+			timing_pos = 1.0
+			timing_dir = -1.0
+		if timing_pos < 0.0:
+			timing_pos = 0.0
+			timing_dir = 1.0
+		timing_marker.position.x = timing_pos * 372.0
+		if float(pjob["timer"]) <= 0.0:
+			paint_queue.pop_front()
+			finish_paint(int(pjob["toy"]), float(pjob["bonus"]))
+	# Heat пада с времето (по-бързо със склад/стая)
+	if int(state.get("heat", 0)) > 0:
+		var decay := delta * (0.55 if int(state["properties"].get("warehouse", 0)) > 0 else 0.28)
+		if int(state["properties"].get("room", 0)) > 0:
+			decay *= 1.4
+		state["heat"] = maxi(0, int(state["heat"]) - int(decay * 10.0) / 10)
+		if rng.randf() < decay:
+			state["heat"] = maxi(0, int(state["heat"]) - 1)
+	_update_police(delta)
+	if marker_node and marker_node.visible:
+		marker_node.rotation.y += delta * 1.6
+		var pulse := 1.0 + sin(Time.get_ticks_msec() / 280.0) * 0.12
+		marker_node.scale = Vector3(pulse, 1.0, pulse)
 	# Работници
 	if int(state["upgrades"]["worker"]) > 0:
 		var swing := sin(Time.get_ticks_msec() / 160.0) * 0.7
@@ -2115,10 +2992,8 @@ func _process(delta: float) -> void:
 					best = i
 			if best >= 0:
 				state["parts"] = int(state["parts"]) - int(TOYS[best]["parts"])
-				var q := roll_quality(0.1)
-				var k := "%d:%d" % [best, q]
-				state["storage"][k] = int(state["storage"].get(k, 0)) + 1
-				show_msg("Сглобявачът направи %s (%s)" % [TOYS[best]["name"], QUALITY_NAMES[q]])
+				state["wip"][str(best)] = int(state["wip"].get(str(best), 0)) + 1
+				show_msg("Сглобявачът сглоби %s — чака боядисване." % TOYS[best]["name"])
 				update_hud()
 	if int(state["upgrades"]["restocker"]) > 0:
 		restock_timer -= delta
@@ -2126,6 +3001,13 @@ func _process(delta: float) -> void:
 			restock_timer = 6.0
 			if count_in(state["storage"]) > 0 and count_in(state["shelf"]) < shelf_capacity():
 				move_all_to_shelf()
+	if int(state["upgrades"].get("painter", 0)) > 0 and paint_queue.is_empty():
+		for k in state["wip"].keys():
+			if int(state["wip"][k]) > 0:
+				queue_paint(int(k))
+				break
+	if int(state["upgrades"].get("packer", 0)) > 0 and count_in(state["painted"]) > 0:
+		pack_all()
 
 	# Най-близка точка за действие
 	current_point = {}
@@ -2141,6 +3023,61 @@ func _process(delta: float) -> void:
 	if autosave_timer <= 0.0:
 		autosave_timer = 12.0
 		save_game()
+
+
+func _update_police(delta: float) -> void:
+	if police.is_empty() or not police.has("node"):
+		return
+	var node: Node3D = police["node"]
+	police_cooldown = maxf(0.0, police_cooldown - delta)
+	var heat := int(state.get("heat", 0))
+	var dist := node.global_position.distance_to(player.global_position)
+	if String(police.get("state", "patrol")) == "chase":
+		chase_timer -= delta
+		var to := player.global_position - node.global_position
+		to.y = 0.0
+		if to.length() > 1.6:
+			var dir := to.normalized()
+			node.position += dir * 6.4 * delta
+			node.rotation.y = atan2(dir.x, dir.z)
+			police["phase"] = float(police["phase"]) + delta * 11.0
+			_animate_walk(node, float(police["phase"]))
+		elif chase_timer > 0.0:
+			police["state"] = "patrol"
+			police_cooldown = 35.0
+			open_panel("police")
+			return
+		if chase_timer <= 0.0:
+			police["state"] = "patrol"
+			police_cooldown = 30.0
+			state["heat"] = maxi(0, heat - 12)
+			show_msg("Избяга от инспектора! Heat пада малко.")
+		return
+	# Патрул по тротоарите
+	var route: Array = police["route"]
+	var target: Vector3 = route[int(police["wp"]) % route.size()]
+	var to2 := target - node.position
+	to2.y = 0.0
+	if to2.length() < 0.5:
+		police["wp"] = int(police["wp"]) + 1
+	else:
+		var dir2 := to2.normalized()
+		node.position += dir2 * 2.5 * delta
+		node.rotation.y = atan2(dir2.x, dir2.z)
+		police["phase"] = float(police["phase"]) + delta * 8.5
+		_animate_walk(node, float(police["phase"]))
+	# Проверка: висок heat + близо + (вечер или специални в теб)
+	var risky := heat >= 35 or (int(state.get("special", 0)) > 0 and heat >= 18)
+	var evening := clock_min >= 1080.0
+	if risky and dist < 6.5 and police_cooldown <= 0.0 and (evening or heat >= 55 or int(state.get("special", 0)) >= 3):
+		# Скриване в склада/магазина помага
+		var hidden := int(state["properties"].get("warehouse", 0)) > 0 and player.global_position.distance_to(Vector3(24, 0, 26)) < 9.0
+		if hidden:
+			show_msg("Инспекторът мина, но си скрит в склада.")
+			police_cooldown = 25.0
+			return
+		police_cooldown = 40.0
+		open_panel("police")
 
 
 func _notification(what: int) -> void:
@@ -2173,7 +3110,15 @@ func _run_autotest() -> void:
 	assert(float(build_queue[0]["bonus"]) > 0.5, "timing bonus")
 	build_queue[0]["timer"] = 0.01
 	await get_tree().create_timer(0.4).timeout
-	assert(count_in(state["storage"]) == 4, "storage after build")
+	assert(count_in(state["wip"]) == 1, "wip after build")
+	assert(queue_paint(0), "queue paint")
+	timing_pos = 0.5
+	_press_timing()
+	paint_queue[0]["timer"] = 0.01
+	await get_tree().create_timer(0.4).timeout
+	assert(count_in(state["painted"]) == 1, "painted after paint")
+	assert(pack_all() == 1, "pack all")
+	assert(count_in(state["storage"]) == 4, "storage after pack")
 	assert(move_all_to_shelf() == 4, "move to shelf")
 	assert(count_in(state["shelf"]) == 4, "shelf count")
 	# Клиенти купуват сами
@@ -2186,7 +3131,9 @@ func _run_autotest() -> void:
 	Engine.time_scale = 1.0
 	assert(int(state["sold"]) >= 1, "customer bought by himself")
 	assert(int(state["money"]) > money_before, "money grew from sales")
-	# Телефонна поръчка
+	# Пазарене + доставка лице в лице
+	haggle_order(0)
+	assert(bool(state["orders"][0].get("haggled", false)), "haggled flag")
 	var order_toy := int(state["orders"][0]["toy"])
 	state["storage"]["%d:1" % order_toy] = int(state["storage"].get("%d:1" % order_toy, 0)) + 1
 	accept_order(0)
@@ -2194,6 +3141,32 @@ func _run_autotest() -> void:
 	assert(deliver_order(0), "deliver order")
 	assert(int(state["money"]) > money2, "order paid")
 	assert(int(state["orders_done"]) == 1, "orders_done")
+	assert(int(state.get("deliveries_done", 0)) == 1, "face to face delivery")
+	# Специални + полиция/heat
+	state["parts"] = int(state["parts"]) + 20
+	state["money"] = int(state["money"]) + 500
+	assert(queue_special(), "queue special")
+	build_queue[0]["timer"] = 0.01
+	await get_tree().create_timer(0.4).timeout
+	assert(int(state["special"]) == 1, "special produced")
+	assert(int(state["heat"]) > 0, "heat rose")
+	assert(sell_special(320), "sell special")
+	assert(int(state["special"]) == 0, "special sold")
+	state["special"] = 2
+	state["heat"] = 60
+	var fine_before := int(state["money"])
+	police_pay_fine()
+	assert(int(state["special"]) == 0, "special confiscated")
+	assert(int(state["money"]) < fine_before, "fine paid")
+	close_panel()
+	mode = "play"
+	# Дистрибутор и имот
+	state["money"] = int(state["money"]) + 6000
+	assert(hire_distributor(), "hire distributor")
+	state["storage"]["0:1"] = int(state["storage"].get("0:1", 0)) + 5
+	assert(give_distributor_stock(false) >= 5, "give distributor stock")
+	assert(buy_property("room"), "buy room")
+	assert(int(state["properties"]["room"]) == 1, "room owned")
 	# Банка
 	take_loan(500)
 	assert(int(state["loan"]) == 500, "loan taken")
@@ -2231,41 +3204,70 @@ func _run_autotest() -> void:
 
 
 func _shot(path: String) -> void:
-	await get_tree().create_timer(0.7).timeout
+	await get_tree().create_timer(0.45).timeout
 	get_viewport().get_texture().get_image().save_png(path)
 
 
 func _run_screenshot() -> void:
-	await _shot("/tmp/toy3-menu.png")
+	await _shot("/tmp/toy4-menu.png")
 	new_game()
 	state["shelf"] = {"0:1": 3, "1:2": 2, "2:1": 2, "3:1": 2, "5:1": 1, "7:2": 1, "9:1": 1}
-	state["storage"] = {"0:1": 2}
+	state["storage"] = {"0:1": 2, "3:2": 1, "7:1": 1}
+	state["wip"] = {"0": 2, "3": 1}
+	state["painted"] = {"1:2": 1}
+	state["special"] = 2
+	state["heat"] = 42
 	state["xp"] = 900
+	state["money"] = 2450
 	refresh_shelf_visuals()
 	start_play()
-	player.position = Vector3(0, 0.2, 15.5)
-	player.rotation.y = 0.0
-	pitch = -0.04
+	player.position = Vector3(7.5, 0.2, 16.5)
+	player.rotation.y = 0.42
+	pitch = -0.03
 	cam_pivot.rotation.x = pitch
 	spawn_customer()
 	spawn_customer()
-	await _shot("/tmp/toy3-street.png")
-	player.position = Vector3(0, 0.2, 2.2)
-	await _shot("/tmp/toy3-inside.png")
-	player.position = Vector3(-3.4, 0.2, 0.4)
-	player.rotation.y = 1.15
-	await _shot("/tmp/toy3-bench.png")
-	open_panel("upgrades")
-	await _shot("/tmp/toy3-upgrades.png")
+	await _shot("/tmp/toy4-street.png")
+	player.position = Vector3(0, 0.2, 2.6)
+	player.rotation.y = 0.0
+	await _shot("/tmp/toy4-inside.png")
+	player.position = Vector3(-3.2, 0.2, 1.6)
+	player.rotation.y = 1.25
+	await _shot("/tmp/toy4-stations.png")
+	open_panel("inventory")
+	await _shot("/tmp/toy4-inventory.png")
+	phone_app = "messages"
 	open_panel("phone")
-	await _shot("/tmp/toy3-phone.png")
-	open_panel("bench")
-	await _shot("/tmp/toy3-build.png")
+	await _shot("/tmp/toy4-phone.png")
+	phone_app = "map"
+	open_panel("phone")
+	await _shot("/tmp/toy4-map.png")
+	open_panel("paint")
+	await _shot("/tmp/toy4-paint.png")
 	close_panel()
+	# Квартал: парк / мотел / полиция
+	player.position = Vector3(-24, 0.2, 2.0)
+	player.rotation.y = 0.0
+	await _shot("/tmp/toy4-park.png")
+	player.position = Vector3(21.0, 0.2, 10.5)
+	player.rotation.y = -0.18
+	await _shot("/tmp/toy4-motel.png")
+	if police.has("node"):
+		(police["node"] as Node3D).position = Vector3(2.2, 0.08, 12.5)
+		(police["node"] as Node3D).rotation.y = PI
+	player.position = Vector3(0, 0.2, 15.5)
+	player.rotation.y = 0.15
+	clock_min = 1140.0
+	await get_tree().create_timer(0.6).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/toy4-police.png")
+	open_panel("police")
+	await _shot("/tmp/toy4-police-panel.png")
+	close_panel()
+	mode = "play"
 	clock_min = 1180.0
-	player.position = Vector3(6.5, 0.2, 13.0)
-	player.rotation.y = 0.5
-	await get_tree().create_timer(1.4).timeout
-	get_viewport().get_texture().get_image().save_png("/tmp/toy3-evening.png")
+	player.position = Vector3(10.5, 0.2, 14.5)
+	player.rotation.y = 0.55
+	await get_tree().create_timer(0.6).timeout
+	get_viewport().get_texture().get_image().save_png("/tmp/toy4-evening.png")
 	print("SCREENSHOTS OK")
 	get_tree().quit()

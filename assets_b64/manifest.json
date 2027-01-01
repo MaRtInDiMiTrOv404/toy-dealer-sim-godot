@@ -1,11 +1,11 @@
 {
   "archive": "assets.zip",
-  "sha256": "6d0b42090891bcbb5e5aded9bb07ef0d067b3c372d344fbacd06ab6980d620cf",
-  "archive_bytes": 3197000,
-  "files": 398,
-  "parts": 8,
-  "glb": 121,
+  "sha256": "5c9655778b6fdef1b722db0e2732f94b467752fbad1cf907c67b5db8ade37dc4",
+  "archive_bytes": 6631885,
+  "files": 488,
+  "parts": 20,
+  "glb": 143,
   "ogg": 10,
-  "png": 68,
-  "import": 199
+  "png": 85,
+  "import": 244
 }
