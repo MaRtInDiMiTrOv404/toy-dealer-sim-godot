@@ -1,9 +1,9 @@
 extends Node3D
-## Toy Dealer Sim v2.0 — завършена 3D low-poly игра за магазин за играчки (Godot 4).
-## Целият свят, UI и звук се строят от код: отваряш проекта и натискаш Play (F5).
+## Toy Dealer Sim v3.0 — завършена 3D low-poly игра за магазин за играчки (Godot 4).
+## Истински CC0 3D модели и звуци от Kenney (виж CREDITS.md) + свят/UI от код. Play (F5).
 
 const SAVE_PATH := "user://toy_dealer_save.json"
-const VERSION := "2.0"
+const VERSION := "3.0"
 
 # Доставчици: цена на част и качество на частите (влияе на качеството на играчките)
 const SUPPLIERS := [
@@ -165,6 +165,13 @@ func _build_audio() -> void:
 	sounds["bad"] = _make_tone(220.0, 0.25, 0.6, -120.0)
 	sounds["day"] = _make_tone(523.0, 0.45, 0.6, 523.0)
 	sounds["order"] = _make_tone(1046.0, 0.28, 0.65, 400.0)
+	# Истински CC0 звуци от Kenney (Interface Sounds / Music Jingles)
+	var file_sounds := {"click": "select_001", "coin": "confirmation_001", "good": "jingles_PIZZI07",
+		"bad": "error_001", "day": "jingles_PIZZI00", "order": "question_001", "build": "open_001"}
+	for sid in file_sounds.keys():
+		var path := "res://assets/audio/%s.ogg" % file_sounds[sid]
+		if ResourceLoader.exists(path):
+			sounds[sid] = load(path)
 	for i in range(6):
 		var p := AudioStreamPlayer.new()
 		add_child(p)
@@ -273,6 +280,37 @@ func add_label3d(parent: Node3D, pos: Vector3, text: String, size := 64, color :
 	return l
 
 
+
+# ---------------------------------------------------------------- CC0 3D модели (Kenney)
+var model_cache: Dictionary = {}
+
+func add_model(parent: Node3D, model_name: String, pos: Vector3, scale_f := 1.0, rot_y := 0.0) -> Node3D:
+	if not model_cache.has(model_name):
+		var path := "res://assets/models/%s.glb" % model_name
+		model_cache[model_name] = load(path) if ResourceLoader.exists(path) else null
+	var scene: PackedScene = model_cache[model_name]
+	if scene == null:
+		return null
+	var inst: Node3D = scene.instantiate()
+	inst.position = pos
+	inst.scale = Vector3.ONE * scale_f
+	inst.rotation.y = rot_y
+	parent.add_child(inst)
+	return inst
+
+
+func play_anim(node: Node, anim: String) -> void:
+	if node == null:
+		return
+	for child in node.find_children("*", "AnimationPlayer", true, false):
+		var ap := child as AnimationPlayer
+		if ap.has_animation(anim):
+			var a := ap.get_animation(anim)
+			a.loop_mode = Animation.LOOP_LINEAR
+			ap.play(anim)
+			return
+
+
 # ---------------------------------------------------------------- среда и свят
 func _build_environment() -> void:
 	var we := WorldEnvironment.new()
@@ -359,7 +397,31 @@ func _car(color: Color) -> Node3D:
 	return c
 
 
+const PEOPLE_MODELS := ["mini_character-male-a", "mini_character-male-b", "mini_character-male-c", "mini_character-male-d",
+	"mini_character-female-a", "mini_character-female-b", "mini_character-female-c", "mini_character-female-d",
+	"blocky_character-a", "blocky_character-b", "blocky_character-c", "blocky_character-d"]
+
 func _make_person(shirt: Color, skin: Color, label_text := "", scale_f := 1.0) -> Node3D:
+	var wrap := Node3D.new()
+	var model_name: String = PEOPLE_MODELS[rng.randi() % PEOPLE_MODELS.size()]
+	if label_text == "Сглобявач" or label_text == "Доставчик":
+		model_name = "mini_character-worker"
+	var base_scale := 0.8 if model_name.begins_with("blocky") else 2.0
+	var inst := add_model(wrap, model_name, Vector3.ZERO, base_scale * scale_f)
+	if inst == null:
+		wrap.queue_free()
+		return _make_person_code(shirt, skin, label_text, scale_f)
+	play_anim(inst, "walk")
+	for meta_name in ["arm_l", "arm_r", "leg_l", "leg_r"]:
+		var dummy := Node3D.new()
+		wrap.add_child(dummy)
+		wrap.set_meta(meta_name, dummy)
+	if label_text != "":
+		add_label3d(wrap, Vector3(0, 2.35 * scale_f, 0), label_text, 56, Color(1, 1, 1))
+	return wrap
+
+
+func _make_person_code(shirt: Color, skin: Color, label_text := "", scale_f := 1.0) -> Node3D:
 	var p := Node3D.new()
 	var pants := Color(0.25, 0.3, 0.55)
 	add_box(p, Vector3(0, 1.02, 0), Vector3(0.62, 0.78, 0.36), shirt)
@@ -574,14 +636,20 @@ func _build_world() -> void:
 		add_sphere(self, Vector3(fx, 0.2, fz), 0.09, CLOTHES[i % CLOTHES.size()])
 		add_cyl(self, Vector3(fx, 0.1, fz), 0.03, 0.03, 0.22, Color(0.2, 0.6, 0.25))
 	# Паркирани и движещи се коли
-	for i in range(4):
-		var pc := _car(CLOTHES[i * 2 % CLOTHES.size()])
-		pc.position = Vector3(-20.0 + i * 13.0, 0.05, 21.2)
+	var parked_models := ["car_sedan", "car_taxi", "car_suv", "car_delivery", "car_van", "car_hatchback-sports", "car_sedan-sports", "car_truck"]
+	for i in range(parked_models.size()):
+		var pc := Node3D.new()
+		pc.position = Vector3(-27.0 + i * 7.6, 0.42, 21.4)
 		add_child(pc)
-	for i in range(4):
-		var mc := _car(CLOTHES[(i * 2 + 1) % CLOTHES.size()])
+		if add_model(pc, parked_models[i], Vector3.ZERO, 1.45, PI / 2.0) == null:
+			pc.add_child(_car(CLOTHES[i % CLOTHES.size()]))
+	var moving_models := ["car_sedan", "car_taxi", "car_police", "car_ambulance", "car_firetruck", "car_suv"]
+	for i in range(6):
+		var mc := Node3D.new()
+		if add_model(mc, moving_models[i], Vector3(0, 0.42, 0), 1.45, PI / 2.0) == null:
+			mc.add_child(_car(CLOTHES[(i * 2 + 1) % CLOTHES.size()]))
 		var lane_z := 14.8 if i % 2 == 0 else 19.2
-		mc.position = Vector3(-34.0 + i * 18.0, 0.05, lane_z)
+		mc.position = Vector3(-36.0 + i * 13.0, 0.05, lane_z)
 		if i % 2 == 1:
 			mc.rotation.y = PI
 		add_child(mc)
@@ -605,6 +673,7 @@ func _build_world() -> void:
 		add_box(self, Vector3(i * 5.0, 0.6, -13), Vector3(0.18, 1.2, 0.18), Color(0.9, 0.9, 0.9))
 		add_box(self, Vector3(i * 5.0, 0.6, 28.5), Vector3(0.18, 1.2, 0.18), Color(0.9, 0.9, 0.9))
 
+	_build_kenney_decor()
 	interact_points = [
 		{"id": "supplier", "pos": Vector3(6.0, 0, 8.6), "prompt": "[E] Доставчици — купи части"},
 		{"id": "bench", "pos": Vector3(-6.3, 0, 0.8), "prompt": "[E] Работна маса — сглоби играчка"},
@@ -615,10 +684,137 @@ func _build_world() -> void:
 	]
 
 
+func _build_kenney_decor() -> void:
+	# ---- Интериор: истински мебели (Kenney Furniture Kit, CC0)
+	add_model(self, "furniture_rugRectangle", Vector3(-1.6, 0.19, 2.2), 2.6, 0.0)
+	add_model(self, "furniture_rugRound", Vector3(4.6, 0.19, -3.4), 2.2, 0.0)
+	add_model(self, "furniture_loungeSofa", Vector3(-5.2, 0.12, 3.4), 2.6, PI)
+	add_model(self, "furniture_loungeChair", Vector3(-2.9, 0.12, 3.5), 2.4, PI - 0.5)
+	add_model(self, "furniture_tableCoffee", Vector3(-4.2, 0.12, 2.4), 2.2, 0.0)
+	add_model(self, "furniture_books", Vector3(-4.35, 0.78, 2.35), 1.6, 0.4)
+	add_model(self, "furniture_lampRoundFloor", Vector3(-6.9, 0.12, 3.9), 2.1, 0.0)
+	add_model(self, "furniture_pottedPlant", Vector3(6.9, 0.12, -5.7), 2.4, 0.0)
+	add_model(self, "furniture_plantSmall1", Vector3(-7.0, 0.12, 3.8), 2.6, 0.0)
+	add_model(self, "furniture_plantSmall2", Vector3(7.0, 0.12, 3.8), 2.6, 0.0)
+	add_model(self, "furniture_plantSmall3", Vector3(1.9, 1.18, 2.8), 1.4, 0.0)
+	add_model(self, "furniture_desk", Vector3(5.9, 0.12, 1.1), 2.6, -PI / 2.0)
+	add_model(self, "furniture_chairDesk", Vector3(5.1, 0.12, 1.1), 2.4, PI / 2.0)
+	add_model(self, "furniture_computerScreen", Vector3(6.05, 1.12, 1.1), 1.9, -PI / 2.0)
+	add_model(self, "furniture_laptop", Vector3(3.15, 1.18, 2.75), 1.7, 0.5)
+	add_model(self, "furniture_sideTableDrawers", Vector3(6.9, 0.12, -1.6), 2.4, -PI / 2.0)
+	add_model(self, "furniture_lampSquareTable", Vector3(6.9, 1.15, -1.6), 1.8, 0.0)
+	add_model(self, "furniture_radio", Vector3(-6.9, 1.12, 1.35), 1.8, 0.7)
+	add_model(self, "furniture_speaker", Vector3(7.05, 0.12, -4.6), 2.2, -PI / 2.0)
+	add_model(self, "furniture_televisionModern", Vector3(7.15, 1.35, -3.2), 2.0, -PI / 2.0)
+	add_model(self, "furniture_coatRackStanding", Vector3(-7.05, 0.12, -1.8), 2.3, 0.0)
+	add_model(self, "furniture_trashcan", Vector3(1.85, 0.12, 4.0), 2.2, 0.0)
+	add_model(self, "furniture_stoolBar", Vector3(-5.15, 0.12, 0.8), 2.3, 0.0)
+	add_model(self, "furniture_kitchenCabinet", Vector3(6.95, 0.12, -5.9), 2.6, -PI / 2.0)
+	add_model(self, "furniture_kitchenFridgeLarge", Vector3(-7.0, 0.12, -4.4), 2.5, PI / 2.0)
+	add_model(self, "furniture_ceilingFan", Vector3(0, 3.55, 0.6), 2.6, 0.0)
+	add_model(self, "furniture_benchCushion", Vector3(0, 0.12, 3.85), 2.6, PI)
+	# Книжарски рафтове отстрани + кашони в склада
+	for bx in [-7.15, 7.15]:
+		add_model(self, "furniture_bookcaseOpen", Vector3(bx, 0.12, -3.4), 2.9, PI / 2.0 if bx < 0 else -PI / 2.0)
+	add_model(self, "furniture_bookcaseClosedWide", Vector3(-7.15, 0.12, 2.2), 2.9, PI / 2.0)
+	for i in range(6):
+		add_model(self, "furniture_cardboardBoxClosed" if i % 2 == 0 else "furniture_cardboardBoxOpen",
+			Vector3(-6.7 + (i % 3) * 0.8, 0.12 + (i / 3) * 0.68, -2.55), 2.7, rng.randf_range(-0.2, 0.2))
+	# Легло модел върху кодовото
+	add_model(self, "furniture_bedSingle", Vector3(-5.6, 0.18, -5.15), 1.05, PI / 2.0)
+	# Витрина: голямо мече + премиум експонати до прозорците
+	add_model(self, "furniture_bear", Vector3(-4.9, 0.72, 5.55), 3.2, 0.0)
+	add_model(self, "furniture_bear", Vector3(4.9, 0.72, 5.55), 2.5, -0.4)
+	add_model(self, "space_rocket_topA", Vector3(6.1, 0.72, 5.55), 1.4, 0.0)
+	add_model(self, "space_astronautA", Vector3(3.7, 0.72, 5.55), 1.25, 0.3)
+	add_model(self, "toy_vehicle-monster-truck", Vector3(-3.6, 0.72, 5.55), 0.85, 0.5)
+	add_model(self, "toy_vehicle-vintage-racer", Vector3(-6.2, 0.72, 5.55), 0.85, -0.4)
+	for gx in [-4.7, 4.7]:
+		add_box(self, Vector3(gx, 0.36, 5.55), Vector3(4.4, 0.72, 0.85), Color(0.55, 0.38, 0.22), true)
+	# Експонати на маса в средата
+	add_model(self, "toy_vehicle-racer", Vector3(-0.75, 0.8, 0.4), 0.55, 0.6)
+	add_model(self, "toy_vehicle-suv", Vector3(0.05, 0.8, 0.2), 0.55, -0.5)
+	add_model(self, "toy_vehicle-truck", Vector3(0.85, 0.8, 0.5), 0.55, 0.9)
+	add_model(self, "space_rover", Vector3(0.45, 0.8, 0.9), 0.7, -0.8)
+	add_model(self, "space_craft_racer", Vector3(-0.35, 0.8, 0.95), 0.7, 0.4)
+	add_model(self, "mini_character-robot", Vector3(1.45, 0.8, 0.1), 0.95, -0.4)
+	add_box(self, Vector3(0.35, 0.4, 0.55), Vector3(3.2, 0.8, 1.35), Color(0.68, 0.47, 0.28), true)
+	add_label3d(self, Vector3(0.35, 1.7, 0.55), "ВИТРИНА", 44, Color(1, 0.9, 0.55))
+	# ---- Улица: дървета, цветя, пейки, лампи, светофар (Nature/City Kits)
+	var tree_models := ["nature_tree_default", "nature_tree_oak", "nature_tree_pineTallA", "nature_tree_detailed", "nature_tree_fat", "city_tree-large", "city_tree-small", "toy_tree"]
+	var tree_pos := [Vector3(-12.5, 0, 10.2), Vector3(12.8, 0, 11.8), Vector3(-13.5, 0, -7), Vector3(13.5, 0, -8),
+		Vector3(-23, 0, 12.5), Vector3(24, 0, 13), Vector3(-24, 0, -5), Vector3(25, 0, -6), Vector3(-10, 0, 26.5), Vector3(10.5, 0, 27.5),
+		Vector3(-19, 0, 26), Vector3(19.5, 0, 25.5), Vector3(-30, 0, 20), Vector3(31, 0, 21)]
+	for i in range(tree_pos.size()):
+		var tm: String = tree_models[i % tree_models.size()]
+		add_model(self, tm, tree_pos[i], 4.6 if tm.begins_with("city") else 2.6, rng.randf() * TAU)
+	for i in range(26):
+		var fx := rng.randf_range(-14.0, 14.0)
+		if absf(fx) < 2.4:
+			fx += 5.0
+		var fm: String = ["nature_flower_redA", "nature_flower_yellowA", "nature_flower_purpleA", "nature_grass_large"][i % 4]
+		add_model(self, fm, Vector3(fx, 0.05, rng.randf_range(5.7, 7.4)), 1.7, rng.randf() * TAU)
+	for bp in [Vector3(-8.6, 0, 6.4), Vector3(8.6, 0, 6.4), Vector3(-12.5, 0, 23.8), Vector3(12.5, 0, 23.8)]:
+		add_model(self, "furniture_bench", bp, 3.4, PI if bp.z < 20 else 0.0)
+		add_model(self, "city_planter", bp + Vector3(1.7, 0, 0), 3.2, 0.0)
+	add_model(self, "nature_plant_bush", Vector3(-9.2, 0, 4.9), 2.4, 0.0)
+	add_model(self, "nature_plant_bushLarge", Vector3(9.2, 0, 4.9), 2.4, 1.0)
+	add_model(self, "nature_mushroom_red", Vector3(-11.8, 0, 8.2), 2.0, 0.0)
+	add_model(self, "nature_rock_largeA", Vector3(15.5, 0, 7.2), 2.2, 0.7)
+	for lx in [-14.0, -7.0, 7.0, 14.0]:
+		add_model(self, "city_light-square" if int(lx) % 14 == 0 else "city_light-curved", Vector3(lx, 0, 12.3), 5.2, PI)
+	add_model(self, "city_traffic-light", Vector3(3.4, 0, 12.6), 7.5, PI)
+	add_model(self, "city_traffic-light", Vector3(-3.4, 0, 21.6), 7.5, 0.0)
+	add_model(self, "city_dumpster", Vector3(-10.8, 0, 2.6), 2.6, 0.4)
+	add_model(self, "city_electricity-pole", Vector3(-26, 0, 12.4), 5.5, 0.0)
+	add_model(self, "city_electricity-pole", Vector3(26, 0, 12.4), 5.5, 0.0)
+	for cx in [-2.2, 2.2, 8.8]:
+		add_model(self, "car_cone", Vector3(cx, 0.05, 8.9), 1.6, 0.0)
+	add_model(self, "city_construction-cone", Vector3(-8.8, 0.05, 8.9), 2.4, 0.0)
+	add_model(self, "car_box", Vector3(7.6, 0.05, 7.4), 2.6, 0.4)
+	add_model(self, "city_detail-awning", Vector3(-17, 2.6, 3.1), 7.0, 0.0)
+	add_model(self, "city_detail-parasol-a", Vector3(13.2, 0, 5.6), 3.6, 0.0)
+	add_model(self, "city_detail-parasol-a", Vector3(-13.2, 0, 5.6), 3.6, 1.2)
+	# Ограда пред парка отдясно
+	for i in range(5):
+		add_model(self, "city_fence", Vector3(11.2 + i * 1.9, 0, 3.4), 2.6, 0.0)
+	# ---- Фон: истински сгради (City Commercial + Suburban) като skyline
+	var skyline := ["city_building-a", "city_building-b", "city_building-c", "city_building-d", "city_building-e",
+		"city_building-f", "city_building-g", "city_building-h", "city_building-i", "city_building-j", "city_building-k",
+		"city_building-skyscraper-a", "city_building-skyscraper-c"]
+	for i in range(skyline.size()):
+		var ang := -0.25 + i * 0.24
+		var dist := 52.0 + (i % 3) * 7.0
+		add_model(self, skyline[i], Vector3(sin(ang) * dist * 1.5, 0, -cos(ang) * dist), 11.0 + (i % 4) * 2.0, ang)
+	var houses := ["city_building-type-a", "city_building-type-b", "city_building-type-c", "city_building-type-d", "city_building-type-e", "city_building-type-f"]
+	for i in range(houses.size()):
+		add_model(self, houses[i], Vector3(-38.0 + i * 15.0, 0, 42.0), 9.0, PI)
+		add_model(self, houses[(i + 3) % houses.size()], Vector3(-40.0 + (i % 2) * 80.0, 0, -18.0 + i * 11.0), 9.0, PI / 2.0 if i % 2 == 0 else -PI / 2.0)
+	# Сладкарница/пекарна експонати + златна монета над входа
+	add_model(self, "food_cake", Vector3(-17, 1.15, 3.4), 2.6, 0.0)
+	add_model(self, "food_pizza-box", Vector3(17.5, 1.15, 2.4), 2.4, 0.4)
+	add_model(self, "food_soda-can", Vector3(18.6, 1.15, 2.4), 2.6, 0.0)
+	var coin := add_model(self, "toy_item-coin-gold", Vector3(0, 5.95, 4.7), 2.4, 0.0)
+	if coin:
+		coin.set_meta("spin", true)
+	add_model(self, "space_satelliteDish", Vector3(24, 8.6, -5), 2.6, 0.6)
+	add_model(self, "space_rocket_finsA", Vector3(-9.6, 0.7, 6.9), 1.7, 0.3)
+
+
+
 func make_toy_visual(toy_idx: int, quality := 1) -> Node3D:
 	var t: Dictionary = TOYS[toy_idx]
 	var c: Color = t["color"]
 	var v := Node3D.new()
+	# Част от играчките са истински CC0 модели
+	var model_toys := {0: ["furniture_bear", 1.55], 1: ["toy_vehicle-racer", 1.15], 3: ["mini_character-robot", 1.05], 7: ["space_rocket_topA", 1.25]}
+	if model_toys.has(toy_idx):
+		var spec: Array = model_toys[toy_idx]
+		if add_model(v, spec[0], Vector3(-0.2 if toy_idx == 0 else 0, 0, 0.12 if toy_idx == 0 else 0), float(spec[1])) != null:
+			if quality == 2:
+				var gbase := add_cyl(v, Vector3(0, 0.03, 0), 0.34, 0.38, 0.06, Color(1, 0.8, 0.25))
+				gbase.material_override = mat_glow(Color(1, 0.8, 0.25), 0.7)
+			return v
 	match toy_idx:
 		0: # Мече
 			add_sphere(v, Vector3(0, 0.22, 0), 0.2, c)
@@ -2028,6 +2224,8 @@ func _run_autotest() -> void:
 	save_game()
 	load_game()
 	assert(int(state["day"]) == 2, "save/load day")
+	assert(model_cache.size() >= 40, "kenney models loaded")
+	print("MODELS LOADED ", model_cache.size())
 	print("AUTOTEST OK money=", state["money"], " sold=", state["sold"], " day=", state["day"], " sim30=", sim_money)
 	get_tree().quit()
 
@@ -2038,7 +2236,7 @@ func _shot(path: String) -> void:
 
 
 func _run_screenshot() -> void:
-	await _shot("/tmp/toy2-menu.png")
+	await _shot("/tmp/toy3-menu.png")
 	new_game()
 	state["shelf"] = {"0:1": 3, "1:2": 2, "2:1": 2, "3:1": 2, "5:1": 1, "7:2": 1, "9:1": 1}
 	state["storage"] = {"0:1": 2}
@@ -2051,23 +2249,23 @@ func _run_screenshot() -> void:
 	cam_pivot.rotation.x = pitch
 	spawn_customer()
 	spawn_customer()
-	await _shot("/tmp/toy2-street.png")
+	await _shot("/tmp/toy3-street.png")
 	player.position = Vector3(0, 0.2, 2.2)
-	await _shot("/tmp/toy2-inside.png")
+	await _shot("/tmp/toy3-inside.png")
 	player.position = Vector3(-3.4, 0.2, 0.4)
 	player.rotation.y = 1.15
-	await _shot("/tmp/toy2-bench.png")
+	await _shot("/tmp/toy3-bench.png")
 	open_panel("upgrades")
-	await _shot("/tmp/toy2-upgrades.png")
+	await _shot("/tmp/toy3-upgrades.png")
 	open_panel("phone")
-	await _shot("/tmp/toy2-phone.png")
+	await _shot("/tmp/toy3-phone.png")
 	open_panel("bench")
-	await _shot("/tmp/toy2-build.png")
+	await _shot("/tmp/toy3-build.png")
 	close_panel()
 	clock_min = 1180.0
 	player.position = Vector3(6.5, 0.2, 13.0)
 	player.rotation.y = 0.5
 	await get_tree().create_timer(1.4).timeout
-	get_viewport().get_texture().get_image().save_png("/tmp/toy2-evening.png")
+	get_viewport().get_texture().get_image().save_png("/tmp/toy3-evening.png")
 	print("SCREENSHOTS OK")
 	get_tree().quit()
